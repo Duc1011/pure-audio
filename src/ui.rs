@@ -605,14 +605,17 @@ impl PureAudioApp {
         let norm_rms = ((rms_db + 60.0) / 60.0).clamp(0.0, 1.0);
 
         ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(label)
-                    .monospace()
-                    .strong()
-                    .size(11.5)
-                    .color(TEXT_MUTED),
+            ui.add_sized(
+                [16.0, 12.0],
+                egui::Label::new(
+                    egui::RichText::new(label)
+                        .monospace()
+                        .strong()
+                        .size(11.5)
+                        .color(TEXT_MUTED),
+                ),
             );
-            let bar_w = (ui.available_width() - 62.0).max(80.0);
+            let bar_w = (ui.available_width() - 68.0).max(80.0);
             let (rect, _) = ui.allocate_exact_size(egui::vec2(bar_w, 12.0), egui::Sense::hover());
             let p = ui.painter();
 
@@ -647,11 +650,14 @@ impl PureAudioApp {
                 p.rect_filled(seg_rect, 2.0, fill);
             }
 
-            ui.label(
-                egui::RichText::new(format!("{peak_db:>5.1} dB"))
-                    .monospace()
-                    .size(11.0)
-                    .color(TEXT_MUTED),
+            ui.add_sized(
+                [58.0, 12.0],
+                egui::Label::new(
+                    egui::RichText::new(format!("{peak_db:>5.1} dB"))
+                        .monospace()
+                        .size(11.0)
+                        .color(TEXT_MUTED),
+                ),
             );
         });
     }
