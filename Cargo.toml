@@ -1,0 +1,38 @@
+[package]
+name = "pure-audio"
+version = "0.1.0"
+edition = "2021"
+description = "1-click system-wide 64-bit DSP and WASAPI Exclusive audio optimizer for wired headphones"
+
+[dependencies]
+eframe = "0.29"
+windows = { version = "0.58", features = [
+    "Win32_Foundation",
+    "Win32_Media_Audio",
+    "Win32_Media_Audio_Endpoints",
+    "Win32_Media_KernelStreaming",
+    "Win32_Media_Multimedia",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Threading",
+    "Win32_UI_Shell_PropertiesSystem",
+    "Win32_Devices_FunctionDiscovery",
+    "Win32_System_Registry",
+    "Win32_Security",
+    "Win32_System_Console",
+] }
+windows-core = "0.58"
+rustfft = "6"
+rubato = "0.15"
+ringbuf = "0.4"
+parking_lot = "0.12"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+rfd = "0.15"
+rand = { version = "0.8", features = ["small_rng"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
