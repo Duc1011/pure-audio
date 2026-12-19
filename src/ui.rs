@@ -323,6 +323,7 @@ impl PureAudioApp {
                     self.config.dsp.preamp_db = preamp;
                     self.config.dsp.custom_bands = bands;
                     self.config.dsp.custom_profile_name = Some(name.clone());
+                    self.config.dsp.use_autoeq = true;
                     self.config.dsp.fir_eq_enabled = true;
                     self.sync_dsp_live();
                     self.error_msg = None;
@@ -497,9 +498,10 @@ impl PureAudioApp {
         resp.clicked()
     }
 
-    /// Custom-painted 20 Hz - 20 kHz logarithmic EQ frequency response graph.
+    /// Custom-painted 20 Hz - 20 kHz logarithmic EQ frequency response graph
+    /// layered over a live 64-band translucent FFT spectrum analyzer.
     fn draw_eq_response_graph(&self, ui: &mut egui::Ui, is_active: bool) {
-        let desired = egui::vec2(ui.available_width(), 96.0);
+        let desired = egui::vec2(ui.available_width(), 108.0);
         let (rect, _) = ui.allocate_exact_size(desired, egui::Sense::hover());
         let p = ui.painter();
 
@@ -527,23 +529,59 @@ impl PureAudioApp {
         // Vertical log-frequency gridlines (100Hz, 1kHz, 10kHz)
         let log_min = 20.0_f64.log10();
         let log_max = 20000.0_f64.log10();
-        for &(freq, label) in &[(100.0_f64, "100Hz"), (1000.0, "1kHz"), (10000.0, "10kHz")] {
+        let freq_markers = [(100.0_f64, "100Hz"), (1000.0, "1kHz"), (10000.0, "10kHz")];
+        for &(freq, _) in &freq_markers {
             let t = ((freq.log10() - log_min) / (log_max - log_min)) as f32;
             let x = plot.left() + t * plot.width();
             p.line_segment(
                 [egui::pos2(x, plot.top()), egui::pos2(x, plot.bottom())],
                 egui::Stroke::new(1.0_f32, egui::Color32::from_rgb(28, 35, 48)),
             );
-            p.text(
-                egui::pos2(x + 3.0, plot.bottom() - 2.0),
-                egui::Align2::LEFT_BOTTOM,
-                label,
-                egui::FontId::proportional(9.5),
-                egui::Color32::from_rgb(100, 116, 139),
-            );
         }
 
-        // Compute curve points
+        // Live 64-band translucent FFT spectrum bars behind the EQ curve
+        let spectrum = self.dsp_control.telemetry.spectrum_snapshot();
+        let num_bins = spectrum.len();
+        if num_bins > 0 {
+            let gap = 1.5_f32;
+            let total_gap = gap * ((num_bins - 1) as f32);
+            let bar_w = ((plot.width() - total_gap) / (num_bins as f32)).max(1.0);
+            for (i, &val) in spectrum.iter().enumerate() {
+                let amp = val.clamp(0.0, 1.0);
+                if amp <= 0.005 {
+                    continue;
+                }
+                let bar_h = (amp * plot.height()).max(1.5);
+                let x = plot.left() + (i as f32) * (bar_w + gap);
+                let bar_rect = egui::Rect::from_min_max(
+                    egui::pos2(x, plot.bottom() - bar_h),
+                    egui::pos2(x + bar_w, plot.bottom()),
+                );
+                let bar_col = if self.config.dsp.ab_bypass {
+                    AMBER.gamma_multiply(0.14 + 0.16 * amp)
+                } else if is_active {
+                    CYAN.gamma_multiply(0.16 + 0.22 * amp)
+                } else {
+                    egui::Color32::from_rgb(100, 116, 139).gamma_multiply(0.12)
+                };
+                p.rect_filled(bar_rect, 1.5, bar_col);
+
+                let cap_rect = egui::Rect::from_min_size(
+                    egui::pos2(x, bar_rect.top()),
+                    egui::vec2(bar_w, 1.5_f32.min(bar_h)),
+                );
+                let cap_col = if self.config.dsp.ab_bypass {
+                    AMBER.gamma_multiply(0.42)
+                } else if is_active {
+                    EMERALD_BRIGHT.gamma_multiply(0.38 + 0.24 * amp)
+                } else {
+                    egui::Color32::from_rgb(148, 163, 184).gamma_multiply(0.22)
+                };
+                p.rect_filled(cap_rect, 0.5, cap_col);
+            }
+        }
+
+        // Compute EQ curve points from combined mastering + loudness + AutoEq bands
         let num_pts = 72usize;
         let freqs: Vec<f64> = (0..num_pts)
             .map(|i| {
@@ -552,8 +590,9 @@ impl PureAudioApp {
             })
             .collect();
 
-        let curve_db = if self.config.dsp.fir_eq_enabled {
-            let (_, bands) = self.config.dsp.active_preamp_and_bands();
+        let eq_flat = self.config.dsp.ab_bypass || !self.config.dsp.fir_eq_enabled;
+        let curve_db = if !eq_flat {
+            let bands = self.config.dsp.active_combined_bands();
             compute_eq_curve_db(&bands, 48000.0, &freqs)
         } else {
             vec![0.0; num_pts]
@@ -569,7 +608,7 @@ impl PureAudioApp {
             line_pts.push(egui::pos2(x, y));
         }
 
-        let curve_color = if !self.config.dsp.fir_eq_enabled {
+        let curve_color = if eq_flat {
             egui::Color32::from_rgb(100, 116, 139)
         } else if is_active {
             EMERALD_BRIGHT
@@ -578,23 +617,107 @@ impl PureAudioApp {
         };
 
         // Translucent gradient mesh under the curve
-        let mut mesh = egui::Mesh::default();
-        let top_fill = curve_color.gamma_multiply(0.24);
-        let bot_fill = egui::Color32::TRANSPARENT;
-        for pt in &line_pts {
-            mesh.colored_vertex(*pt, top_fill);
-            mesh.colored_vertex(egui::pos2(pt.x, plot.bottom()), bot_fill);
+        if !eq_flat {
+            let mut mesh = egui::Mesh::default();
+            let top_fill = curve_color.gamma_multiply(0.22);
+            let bot_fill = egui::Color32::TRANSPARENT;
+            for pt in &line_pts {
+                mesh.colored_vertex(*pt, top_fill);
+                mesh.colored_vertex(egui::pos2(pt.x, plot.bottom()), bot_fill);
+            }
+            for i in 0..(line_pts.len() - 1) {
+                let idx = (i * 2) as u32;
+                mesh.add_triangle(idx, idx + 1, idx + 2);
+                mesh.add_triangle(idx + 1, idx + 3, idx + 2);
+            }
+            p.add(egui::Shape::mesh(mesh));
         }
-        for i in 0..(line_pts.len() - 1) {
-            let idx = (i * 2) as u32;
-            mesh.add_triangle(idx, idx + 1, idx + 2);
-            mesh.add_triangle(idx + 1, idx + 3, idx + 2);
-        }
-        p.add(egui::Shape::mesh(mesh));
+
         p.add(egui::Shape::line(
             line_pts,
             egui::Stroke::new(2.0_f32, curve_color),
         ));
+
+        // Draw frequency axis labels on top for crisp legibility
+        for &(freq, label) in &freq_markers {
+            let t = ((freq.log10() - log_min) / (log_max - log_min)) as f32;
+            let x = plot.left() + t * plot.width();
+            p.text(
+                egui::pos2(x + 3.0, plot.bottom() - 2.0),
+                egui::Align2::LEFT_BOTTOM,
+                label,
+                egui::FontId::proportional(9.5),
+                egui::Color32::from_rgb(148, 163, 184),
+            );
+        }
+
+        if self.config.dsp.ab_bypass {
+            p.text(
+                egui::pos2(plot.left() + 4.0, plot.top() + 2.0),
+                egui::Align2::LEFT_TOP,
+                "BYPASS · ÂM GỐC (BÙ ÂM LƯỢNG)",
+                egui::FontId::proportional(9.5),
+                AMBER.gamma_multiply(0.9),
+            );
+        }
+    }
+
+    fn draw_tone_slider(
+        ui: &mut egui::Ui,
+        label: &str,
+        value: &mut f32,
+        accent: egui::Color32,
+    ) -> bool {
+        let mut changed = false;
+        let display_val = if value.abs() < 0.05 { 0.0_f32 } else { *value };
+        let val_color = if display_val.abs() > 0.05 {
+            accent
+        } else {
+            TEXT_MUTED
+        };
+
+        ui.horizontal(|ui| {
+            ui.label(
+                egui::RichText::new(label)
+                    .size(11.5)
+                    .color(TEXT_PRIMARY),
+            );
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let txt = if display_val == 0.0 {
+                    "0.0 dB".to_string()
+                } else {
+                    format!("{display_val:+.1} dB")
+                };
+                ui.label(
+                    egui::RichText::new(txt)
+                        .monospace()
+                        .strong()
+                        .size(11.5)
+                        .color(val_color),
+                );
+            });
+        });
+
+        ui.scope(|ui| {
+            ui.spacing_mut().slider_width = ui.available_width();
+            ui.visuals_mut().selection.bg_fill = accent;
+            ui.visuals_mut().selection.stroke = egui::Stroke::new(1.0_f32, accent);
+            if ui
+                .add(
+                    egui::Slider::new(value, -6.0_f32..=6.0_f32)
+                        .step_by(0.5)
+                        .show_value(false),
+                )
+                .changed()
+            {
+                if value.abs() < 0.05 {
+                    *value = 0.0;
+                }
+                changed = true;
+            }
+        });
+
+        changed
     }
 
     /// Segmented 32-LED stereo VU meter bar.
@@ -996,11 +1119,11 @@ impl eframe::App for PureAudioApp {
                                         egui::vec2(right_w, 0.0),
                                         egui::Layout::top_down(egui::Align::Min),
                                         |ui| {
-                                            // Card 1: EQ Curve + LED VU Meters
+                                            // Card 1: EQ Curve + Live Spectrum + LED VU Meters
                                             Self::studio_card().show(ui, |ui| {
                                                 ui.horizontal(|ui| {
                                                     ui.label(
-                                                        egui::RichText::new("ĐÁP TUYẾN FIR EQ & TÍN HIỆU 64-BIT")
+                                                        egui::RichText::new("ĐÁP TUYẾN FIR EQ & PHỔ NHẠC 64-BIT")
                                                             .size(11.0)
                                                             .strong()
                                                             .color(TEXT_MUTED),
@@ -1014,13 +1137,78 @@ impl eframe::App for PureAudioApp {
                                                                 .unwrap_or("24-bit Exclusive Ready");
                                                             ui.label(
                                                                 egui::RichText::new(fmt_label)
-                                                                    .size(11.0)
+                                                                    .size(10.5)
                                                                     .color(if is_active {
                                                                         EMERALD_BRIGHT
                                                                     } else {
                                                                         CYAN
                                                                     }),
                                                             );
+
+                                                            ui.add_space(6.0);
+
+                                                            let bypassing = self.config.dsp.ab_bypass;
+                                                            let (ab_text, ab_fill, ab_stroke, ab_fg) =
+                                                                if bypassing {
+                                                                    (
+                                                                        "A/B: ÂM GỐC",
+                                                                        AMBER.gamma_multiply(0.24),
+                                                                        AMBER,
+                                                                        egui::Color32::from_rgb(
+                                                                            254, 243, 199,
+                                                                        ),
+                                                                    )
+                                                                } else {
+                                                                    (
+                                                                        "A/B: ĐÃ CHỈNH",
+                                                                        if is_active {
+                                                                            EMERALD
+                                                                                .gamma_multiply(0.20)
+                                                                        } else {
+                                                                            CARD_INNER_BG
+                                                                        },
+                                                                        if is_active {
+                                                                            EMERALD
+                                                                                .gamma_multiply(0.75)
+                                                                        } else {
+                                                                            egui::Color32::from_rgb(
+                                                                                51, 65, 85,
+                                                                            )
+                                                                        },
+                                                                        if is_active {
+                                                                            EMERALD_BRIGHT
+                                                                        } else {
+                                                                            TEXT_PRIMARY
+                                                                        },
+                                                                    )
+                                                                };
+
+                                                            ui.scope(|ui| {
+                                                                ui.spacing_mut().button_padding =
+                                                                    egui::vec2(9.0, 2.5);
+                                                                let ab_btn = egui::Button::new(
+                                                                    egui::RichText::new(ab_text)
+                                                                        .size(10.5)
+                                                                        .strong()
+                                                                        .color(ab_fg),
+                                                                )
+                                                                .fill(ab_fill)
+                                                                .stroke(egui::Stroke::new(
+                                                                    1.0_f32, ab_stroke,
+                                                                ))
+                                                                .rounding(12.0);
+                                                                if ui
+                                                                    .add(ab_btn)
+                                                                    .on_hover_text(
+                                                                        "A/B SO SÁNH nhanh giữa âm gốc và âm đã chỉnh DSP (tự bù âm lượng)",
+                                                                    )
+                                                                    .clicked()
+                                                                {
+                                                                    self.config.dsp.ab_bypass =
+                                                                        !self.config.dsp.ab_bypass;
+                                                                    self.sync_dsp_live();
+                                                                }
+                                                            });
                                                         },
                                                     );
                                                 });
@@ -1144,90 +1332,124 @@ impl eframe::App for PureAudioApp {
                                                     }
                                                 });
 
-                                                ui.add_space(4.0);
+                                                ui.add_space(6.0);
                                                 ui.horizontal(|ui| {
                                                     ui.label(
-                                                        egui::RichText::new("CHẤT ÂM (PRESET EQ)")
-                                                            .size(11.0)
-                                                            .strong()
-                                                            .color(TEXT_MUTED),
+                                                        egui::RichText::new(
+                                                            "CHỈNH CHẤT ÂM (3-BAND MASTERING)",
+                                                        )
+                                                        .size(11.0)
+                                                        .strong()
+                                                        .color(TEXT_MUTED),
                                                     );
                                                     ui.with_layout(
-                                                        egui::Layout::right_to_left(egui::Align::Center),
+                                                        egui::Layout::right_to_left(
+                                                            egui::Align::Center,
+                                                        ),
                                                         |ui| {
-                                                            if ui.small_button("Nạp AutoEq (.txt)").clicked() {
+                                                            if ui
+                                                                .small_button("Nạp AutoEq (.txt)")
+                                                                .clicked()
+                                                            {
                                                                 self.import_autoeq_file();
+                                                            }
+                                                            ui.add_space(4.0);
+                                                            if ui
+                                                                .small_button("Reset 0 dB")
+                                                                .clicked()
+                                                            {
+                                                                self.config.dsp.bass_db = 0.0;
+                                                                self.config.dsp.vocal_db = 0.0;
+                                                                self.config.dsp.treble_db = 0.0;
+                                                                changed = true;
                                                             }
                                                         },
                                                     );
                                                 });
 
-                                                ui.horizontal_wrapped(|ui| {
-                                                    let presets = [
-                                                        (EqPreset::PureReference, "Pure Flat"),
-                                                        (EqPreset::AudiophileDetail, "Audiophile"),
-                                                        (EqPreset::WarmMusical, "Warm"),
-                                                        (EqPreset::VocalAcoustic, "Vocal"),
-                                                    ];
-                                                    for (p, label) in presets {
-                                                        let selected = self.config.dsp.preset == p;
-                                                        let btn = egui::Button::new(
-                                                            egui::RichText::new(label)
-                                                                .size(12.0)
-                                                                .strong()
-                                                                .color(if selected {
-                                                                    egui::Color32::WHITE
-                                                                } else {
-                                                                    TEXT_MUTED
-                                                                }),
+                                                ui.add_space(2.0);
+                                                if Self::draw_tone_slider(
+                                                    ui,
+                                                    "BASS (85 Hz · Lực & Sâu)",
+                                                    &mut self.config.dsp.bass_db,
+                                                    AMBER,
+                                                ) {
+                                                    changed = true;
+                                                }
+                                                ui.add_space(3.0);
+                                                if Self::draw_tone_slider(
+                                                    ui,
+                                                    "VOCAL (2.2 kHz · Rõ giọng)",
+                                                    &mut self.config.dsp.vocal_db,
+                                                    EMERALD_BRIGHT,
+                                                ) {
+                                                    changed = true;
+                                                }
+                                                ui.add_space(3.0);
+                                                if Self::draw_tone_slider(
+                                                    ui,
+                                                    "TREBLE (9.5 kHz · Thoáng & Sáng)",
+                                                    &mut self.config.dsp.treble_db,
+                                                    CYAN,
+                                                ) {
+                                                    changed = true;
+                                                }
+
+                                                if !self.config.dsp.custom_bands.is_empty() {
+                                                    ui.add_space(5.0);
+                                                    let enabled = self.config.dsp.use_autoeq;
+                                                    let name = self
+                                                        .config
+                                                        .dsp
+                                                        .custom_profile_name
+                                                        .as_deref()
+                                                        .unwrap_or("AutoEq");
+                                                    let count = self.config.dsp.custom_bands.len();
+                                                    let label = if enabled {
+                                                        format!(
+                                                            "AutoEq: {name} ({count} dải) · BẬT"
                                                         )
-                                                        .fill(if selected {
-                                                            EMERALD.gamma_multiply(0.32)
-                                                        } else {
-                                                            CARD_INNER_BG
-                                                        })
-                                                        .stroke(egui::Stroke::new(
-                                                            1.0_f32,
-                                                            if selected { EMERALD } else { CARD_BORDER },
-                                                        ))
-                                                        .rounding(16.0);
-
-                                                        if ui.add(btn).on_hover_text(p.label_vi()).clicked() {
-                                                            self.config.dsp.preset = p;
-                                                            changed = true;
-                                                        }
-                                                    }
-
-                                                    if !self.config.dsp.custom_bands.is_empty() {
-                                                        let selected = self.config.dsp.preset == EqPreset::Custom;
-                                                        let name = self
-                                                            .config
-                                                            .dsp
-                                                            .custom_profile_name
-                                                            .as_deref()
-                                                            .unwrap_or("AutoEq");
-                                                        let btn = egui::Button::new(
-                                                            egui::RichText::new(format!("Custom: {name}"))
-                                                                .size(12.0)
-                                                                .strong(),
+                                                    } else {
+                                                        format!(
+                                                            "AutoEq: {name} ({count} dải) · TẮT"
                                                         )
-                                                        .fill(if selected {
-                                                            CYAN.gamma_multiply(0.28)
-                                                        } else {
-                                                            CARD_INNER_BG
-                                                        })
-                                                        .stroke(egui::Stroke::new(
-                                                            1.0_f32,
-                                                            if selected { CYAN } else { CARD_BORDER },
-                                                        ))
-                                                        .rounding(16.0);
+                                                    };
+                                                    let btn = egui::Button::new(
+                                                        egui::RichText::new(label)
+                                                            .size(11.5)
+                                                            .strong()
+                                                            .color(if enabled {
+                                                                egui::Color32::WHITE
+                                                            } else {
+                                                                TEXT_MUTED
+                                                            }),
+                                                    )
+                                                    .fill(if enabled {
+                                                        CYAN.gamma_multiply(0.28)
+                                                    } else {
+                                                        CARD_INNER_BG
+                                                    })
+                                                    .stroke(egui::Stroke::new(
+                                                        1.0_f32,
+                                                        if enabled { CYAN } else { CARD_BORDER },
+                                                    ))
+                                                    .rounding(16.0);
 
-                                                        if ui.add(btn).clicked() {
-                                                            self.config.dsp.preset = EqPreset::Custom;
-                                                            changed = true;
+                                                    if ui
+                                                        .add(btn)
+                                                        .on_hover_text(
+                                                            "Bấm để bật/tắt profile AutoEq đã nạp (kết hợp với 3-Band Mastering)",
+                                                        )
+                                                        .clicked()
+                                                    {
+                                                        self.config.dsp.use_autoeq =
+                                                            !self.config.dsp.use_autoeq;
+                                                        if self.config.dsp.use_autoeq {
+                                                            self.config.dsp.fir_eq_enabled = true;
                                                         }
+                                                        changed = true;
                                                     }
-                                                });
+                                                }
 
                                                 if changed {
                                                     self.sync_dsp_live();
@@ -1244,6 +1466,15 @@ impl eframe::App for PureAudioApp {
                                                 );
                                                 ui.add_space(2.0);
                                                 let mut changed = false;
+                                                if Self::draw_dsp_toggle_card(
+                                                    ui,
+                                                    "Loudness thông minh (ISO 226)",
+                                                    "Tự bù Bass/Treble khi nghe âm lượng nhỏ",
+                                                    &mut self.config.dsp.loudness_enabled,
+                                                ) {
+                                                    changed = true;
+                                                }
+                                                ui.add_space(6.0);
                                                 ui.columns(2, |cols| {
                                                     if Self::draw_dsp_toggle_card(
                                                         &mut cols[0],

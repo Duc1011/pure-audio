@@ -22,8 +22,9 @@ pub struct EqBand {
     pub filter_type: FilterType,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
 pub enum EqPreset {
+    #[default]
     PureReference,
     AudiophileDetail,
     WarmMusical,
@@ -31,6 +32,7 @@ pub enum EqPreset {
     Custom,
 }
 
+#[allow(dead_code)]
 impl EqPreset {
     pub fn label_vi(&self) -> &'static str {
         match self {
@@ -172,6 +174,99 @@ pub fn parse_autoeq_txt(content: &str) -> (f64, Vec<EqBand>) {
     }
 
     (preamp_db, bands)
+}
+
+/// Builds the combined mastering EQ band stack:
+/// - BASS: LowShelf @ 85 Hz, Q 0.71 (if |bass_db| > 0.05, clamped -6..=6 dB)
+/// - VOCAL: Peaking @ 2200 Hz, Q 0.90 (if |vocal_db| > 0.05, clamped -6..=6 dB)
+/// - TREBLE: HighShelf @ 9500 Hz, Q 0.71 (if |treble_db| > 0.05, clamped -6..=6 dB)
+/// - Dynamic Loudness ISO 226 when `loudness_enabled && volume_percent < 85.0`:
+///   `factor = ((85.0 - volume_percent.clamp(10.0, 85.0)) / 75.0) as f64`
+///   -> LowShelf @ 65 Hz Q 0.65 gain `4.5 * factor` + HighShelf @ 10500 Hz Q 0.65 gain `2.2 * factor`
+/// - Followed by `autoeq_bands`.
+pub fn build_mastering_tone_bands(
+    bass_db: f64,
+    vocal_db: f64,
+    treble_db: f64,
+    loudness_enabled: bool,
+    volume_percent: f32,
+    autoeq_bands: &[EqBand],
+) -> Vec<EqBand> {
+    let mut bands = Vec::with_capacity(5 + autoeq_bands.len());
+
+    let bass = bass_db.clamp(-6.0, 6.0);
+    if bass.abs() > 0.05 {
+        bands.push(EqBand {
+            freq_hz: 85.0,
+            gain_db: bass,
+            q: 0.71,
+            filter_type: FilterType::LowShelf,
+        });
+    }
+
+    let vocal = vocal_db.clamp(-6.0, 6.0);
+    if vocal.abs() > 0.05 {
+        bands.push(EqBand {
+            freq_hz: 2200.0,
+            gain_db: vocal,
+            q: 0.90,
+            filter_type: FilterType::Peaking,
+        });
+    }
+
+    let treble = treble_db.clamp(-6.0, 6.0);
+    if treble.abs() > 0.05 {
+        bands.push(EqBand {
+            freq_hz: 9500.0,
+            gain_db: treble,
+            q: 0.71,
+            filter_type: FilterType::HighShelf,
+        });
+    }
+
+    if loudness_enabled && volume_percent < 85.0 {
+        let factor = ((85.0 - volume_percent.clamp(10.0, 85.0)) / 75.0) as f64;
+        if factor > 0.0 {
+            bands.push(EqBand {
+                freq_hz: 65.0,
+                gain_db: 4.5 * factor,
+                q: 0.65,
+                filter_type: FilterType::LowShelf,
+            });
+            bands.push(EqBand {
+                freq_hz: 10500.0,
+                gain_db: 2.2 * factor,
+                q: 0.65,
+                filter_type: FilterType::HighShelf,
+            });
+        }
+    }
+
+    bands.extend_from_slice(autoeq_bands);
+    bands
+}
+
+/// Estimates average EQ gain (in dB) across 24 log-spaced frequencies from 100 Hz to 8000 Hz,
+/// clamped to `[-6.0, 6.0]`, for loudness-matched A/B comparison.
+pub fn estimate_auto_gain_db(bands: &[EqBand], sample_rate: f64) -> f64 {
+    if bands.is_empty() {
+        return 0.0;
+    }
+    const N: usize = 24;
+    let f_min = 100.0_f64;
+    let f_max = 8000.0_f64;
+    let log_min = f_min.ln();
+    let log_span = f_max.ln() - log_min;
+
+    let mut freqs = [0.0_f64; N];
+    for (i, slot) in freqs.iter_mut().enumerate() {
+        let t = (i as f64) / ((N - 1) as f64);
+        *slot = (log_min + t * log_span).exp();
+    }
+
+    let curve = compute_eq_curve_db(bands, sample_rate, &freqs);
+    let avg_db = curve.iter().sum::<f64>() / (N as f64);
+    avg_db.clamp(-6.0, 6.0)
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -539,5 +634,99 @@ Filter 4: ON HSC Fc 8000 Hz Gain -1.5 dB Q 0.8
         let (preamp_db, bands) = EqPreset::PureReference.bands_and_preamp();
         assert_eq!(preamp_db, 0.0);
         assert!(bands.is_empty());
+    }
+
+    #[test]
+    fn test_eq_preset_default_is_pure_reference() {
+        assert_eq!(EqPreset::default(), EqPreset::PureReference);
+    }
+
+    #[test]
+    fn test_build_mastering_tone_bands() {
+        // Deadzone skips tiny adjustments, loudness disabled at 80%
+        let empty = build_mastering_tone_bands(0.02, -0.05, 0.0, false, 80.0, &[]);
+        assert!(empty.is_empty());
+
+        // All 3 tone bands + clamping + loudness at 10% (factor = 1.0) + AutoEq suffix
+        let autoeq = vec![EqBand {
+            freq_hz: 1000.0,
+            gain_db: -2.0,
+            q: 2.0,
+            filter_type: FilterType::Peaking,
+        }];
+        let bands = build_mastering_tone_bands(9.0, -3.5, -8.0, true, 10.0, &autoeq);
+        assert_eq!(bands.len(), 6);
+        assert_eq!(bands[0].filter_type, FilterType::LowShelf);
+        assert!((bands[0].freq_hz - 85.0).abs() < 1e-6);
+        assert!((bands[0].gain_db - 6.0).abs() < 1e-6);
+        assert!((bands[0].q - 0.71).abs() < 1e-6);
+
+        assert_eq!(bands[1].filter_type, FilterType::Peaking);
+        assert!((bands[1].freq_hz - 2200.0).abs() < 1e-6);
+        assert!((bands[1].gain_db - (-3.5)).abs() < 1e-6);
+        assert!((bands[1].q - 0.90).abs() < 1e-6);
+
+        assert_eq!(bands[2].filter_type, FilterType::HighShelf);
+        assert!((bands[2].freq_hz - 9500.0).abs() < 1e-6);
+        assert!((bands[2].gain_db - (-6.0)).abs() < 1e-6);
+        assert!((bands[2].q - 0.71).abs() < 1e-6);
+
+        assert_eq!(bands[3].filter_type, FilterType::LowShelf);
+        assert!((bands[3].freq_hz - 65.0).abs() < 1e-6);
+        assert!((bands[3].gain_db - 4.5).abs() < 1e-6);
+        assert!((bands[3].q - 0.65).abs() < 1e-6);
+
+        assert_eq!(bands[4].filter_type, FilterType::HighShelf);
+        assert!((bands[4].freq_hz - 10500.0).abs() < 1e-6);
+        assert!((bands[4].gain_db - 2.2).abs() < 1e-6);
+        assert!((bands[4].q - 0.65).abs() < 1e-6);
+
+        assert_eq!(bands[5], autoeq[0]);
+
+        // Loudness off at >= 85%
+        let no_loud = build_mastering_tone_bands(0.0, 0.0, 0.0, true, 85.0, &[]);
+        assert!(no_loud.is_empty());
+
+        // Loudness mid factor at 47.5% (factor = 0.5)
+        let mid_loud = build_mastering_tone_bands(0.0, 0.0, 0.0, true, 47.5, &[]);
+        assert_eq!(mid_loud.len(), 2);
+        assert!((mid_loud[0].gain_db - 2.25).abs() < 1e-6);
+        assert!((mid_loud[1].gain_db - 1.1).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_estimate_auto_gain_db() {
+        assert_eq!(estimate_auto_gain_db(&[], 48000.0), 0.0);
+
+        let boost = vec![EqBand {
+            freq_hz: 1000.0,
+            gain_db: 6.0,
+            q: 0.7,
+            filter_type: FilterType::Peaking,
+        }];
+        let g = estimate_auto_gain_db(&boost, 48000.0);
+        assert!(g > 0.5 && g <= 6.0, "expected positive auto-gain, got {g}");
+
+        // Huge boost clamps at +6.0 dB
+        let huge = vec![
+            EqBand {
+                freq_hz: 1000.0,
+                gain_db: 18.0,
+                q: 0.2,
+                filter_type: FilterType::Peaking,
+            },
+        ];
+        assert!((estimate_auto_gain_db(&huge, 48000.0) - 6.0).abs() < 1e-6);
+
+        // Huge cut clamps at -6.0 dB
+        let cut = vec![
+            EqBand {
+                freq_hz: 1000.0,
+                gain_db: -18.0,
+                q: 0.2,
+                filter_type: FilterType::Peaking,
+            },
+        ];
+        assert!((estimate_auto_gain_db(&cut, 48000.0) - (-6.0)).abs() < 1e-6);
     }
 }
