@@ -1,7 +1,7 @@
 use std::f64::consts::PI;
 
 /// 4x Oversampled True-Peak Limiter in 64-bit float (`f64`).
-/// Prevents inter-sample overs and digital clipping before hitting Realtek ALC257.
+/// Prevents inter-sample overs and digital clipping before hitting the output DAC.
 pub struct TruePeakLimiter {
     ceiling_lin: f64,
     gain: f64,

@@ -39,13 +39,19 @@ impl Default for AppConfig {
     }
 }
 
+fn legacy_config_path() -> Option<PathBuf> {
+    std::env::current_exe()
+        .ok()
+        .and_then(|exe| exe.parent().map(|dir| dir.join("pure_audio_config.json")))
+}
+
 fn config_path() -> PathBuf {
-    if let Ok(exe) = std::env::current_exe() {
-        if let Some(dir) = exe.parent() {
-            return dir.join("pure_audio_config.json");
+    if let Ok(appdata) = std::env::var("APPDATA") {
+        if !appdata.trim().is_empty() {
+            return PathBuf::from(appdata).join("PureAudio").join("config.json");
         }
     }
-    PathBuf::from("pure_audio_config.json")
+    legacy_config_path().unwrap_or_else(|| PathBuf::from("pure_audio_config.json"))
 }
 
 fn load_config() -> AppConfig {
@@ -55,11 +61,23 @@ fn load_config() -> AppConfig {
             return cfg;
         }
     }
+    if let Some(legacy) = legacy_config_path() {
+        if legacy != path {
+            if let Ok(text) = std::fs::read_to_string(&legacy) {
+                if let Ok(cfg) = serde_json::from_str::<AppConfig>(&text) {
+                    return cfg;
+                }
+            }
+        }
+    }
     AppConfig::default()
 }
 
 fn save_config(cfg: &AppConfig) {
     let path = config_path();
+    if let Some(parent) = path.parent() {
+        let _ = std::fs::create_dir_all(parent);
+    }
     if let Ok(json) = serde_json::to_string_pretty(cfg) {
         let _ = std::fs::write(path, json);
     }
@@ -229,10 +247,14 @@ impl PureAudioApp {
             Arc::clone(&self.dsp_control),
         ) {
             Ok(eng) => {
+                let rate_str = if eng.negotiated_format.sample_rate % 1000 == 0 {
+                    format!("{} kHz", eng.negotiated_format.sample_rate / 1000)
+                } else {
+                    format!("{:.1} kHz", eng.negotiated_format.sample_rate as f32 / 1000.0)
+                };
                 let fmt_str = format!(
-                    "In {} Hz -> {}",
-                    eng.capture_rate,
-                    eng.negotiated_format.description()
+                    "{}-bit / {} Exclusive",
+                    eng.negotiated_format.valid_bits, rate_str
                 );
                 self.active_format_str = Some(fmt_str);
                 self.engine = Some(eng);
@@ -251,21 +273,20 @@ impl PureAudioApp {
     }
 
     fn launch_vbcable_installer(&mut self) {
-        let local_setup = std::path::Path::new(
-            r"C:\Users\ADMIN\.gemini\antigravity\scratch\pure-audio\vbcable\extracted\VBCABLE_Setup_x64.exe",
-        );
-        let (target, ok_msg, err_prefix) = if local_setup.exists() {
-            (
-                local_setup.to_string_lossy().into_owned(),
+        let local_setup = std::env::current_exe()
+            .ok()
+            .and_then(|exe| exe.parent().map(|d| d.join("VBCABLE_Setup_x64.exe")));
+        let (target, ok_msg, err_prefix) = match local_setup {
+            Some(ref path) if path.exists() => (
+                path.to_string_lossy().into_owned(),
                 "Đã mở bộ cài VBCABLE_Setup_x64.exe. Cài xong bấm 'Quét lại'.",
                 "Không mở được VBCABLE_Setup_x64.exe",
-            )
-        } else {
-            (
+            ),
+            _ => (
                 "https://vb-audio.com/Cable/".to_string(),
                 "Đã mở trang tải VB-Cable (vb-audio.com/Cable). Cài xong bấm 'Quét lại'.",
                 "Không mở được trình duyệt",
-            )
+            ),
         };
 
         match Command::new("cmd")
@@ -934,15 +955,15 @@ impl eframe::App for PureAudioApp {
                                                 .color(egui::Color32::WHITE),
                                         );
                                         let hw_text = match &hp_info {
-                                            Some(hp) => {
-                                                let nahimic = if hp.has_nahimic_apo {
-                                                    " · Bypass Nahimic APO"
-                                                } else {
-                                                    ""
-                                                };
-                                                format!("Realtek ALC257 · {}{}", hp.name, nahimic)
-                                            }
-                                            None => "Chưa phát hiện tai nghe dây (Realtek 3.5mm)".to_string(),
+                                            Some(hp) => match &hp.detected_apo {
+                                                Some(apo) => {
+                                                    format!("{} · Bypass {} APO", hp.name, apo)
+                                                }
+                                                None => {
+                                                    format!("{} · Bypass Windows Mixer & APO", hp.name)
+                                                }
+                                            },
+                                            None => "Chưa phát hiện thiết bị tai nghe / DAC".to_string(),
                                         };
                                         ui.label(
                                             egui::RichText::new(hw_text)
@@ -1123,7 +1144,7 @@ impl eframe::App for PureAudioApp {
                                             Self::studio_card().show(ui, |ui| {
                                                 ui.horizontal(|ui| {
                                                     ui.label(
-                                                        egui::RichText::new("ĐÁP TUYẾN FIR EQ & PHỔ NHẠC 64-BIT")
+                                                        egui::RichText::new("FIR EQ & PHỔ NHẠC")
                                                             .size(11.0)
                                                             .strong()
                                                             .color(TEXT_MUTED),

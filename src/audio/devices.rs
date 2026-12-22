@@ -23,7 +23,7 @@ pub struct AudioDeviceInfo {
     pub is_default: bool,
     pub is_virtual_cable: bool,
     pub is_wired_headphone: bool,
-    pub has_nahimic_apo: bool,
+    pub detected_apo: Option<String>,
 }
 
 #[derive(Debug, Clone)]
@@ -107,11 +107,9 @@ pub fn get_device_friendly_name(device: &IMMDevice) -> String {
     }
 }
 
-fn check_nahimic_apo_in_registry(device_id: &str) -> bool {
+fn detect_oem_apo_in_registry(device_id: &str) -> Option<String> {
     // Device ID looks like "{0.0.0.00000000}.{cd2eeec6-266c-4c15-8258-c712c4f58c11}"
-    let Some((_, guid_part)) = device_id.split_once("}.{") else {
-        return false;
-    };
+    let (_, guid_part) = device_id.split_once("}.{")?;
     let guid = format!("{{{guid_part}");
     let subkey = format!(
         "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\{guid}\\Properties"
@@ -121,12 +119,12 @@ fn check_nahimic_apo_in_registry(device_id: &str) -> bool {
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &subkey_w, 0, KEY_READ, &mut hkey).is_err() {
-            return false;
+            return None;
         }
         let mut idx = 0u32;
         let mut name_buf = [0u16; 256];
         let mut data_buf = [0u8; 512];
-        let mut found = false;
+        let mut detected: Option<String> = None;
 
         loop {
             let mut name_len = name_buf.len() as u32;
@@ -150,18 +148,31 @@ fn check_nahimic_apo_in_registry(device_id: &str) -> bool {
                     data_buf.as_ptr() as *const u16,
                     (data_len as usize) / 2,
                 );
-                let text = String::from_utf16_lossy(u16_slice);
-                if text.to_ascii_lowercase().contains("nahimic")
-                    || text.to_ascii_lowercase().contains("a-volute")
-                {
-                    found = true;
+                let text = String::from_utf16_lossy(u16_slice).to_ascii_lowercase();
+                let apo_name = if text.contains("nahimic") || text.contains("a-volute") {
+                    Some("Nahimic")
+                } else if text.contains("dolby") {
+                    Some("Dolby Audio")
+                } else if text.contains("dts") {
+                    Some("DTS Audio")
+                } else if text.contains("maxxaudio") || text.contains("waves") {
+                    Some("Waves MaxxAudio")
+                } else if text.contains("sonic studio") {
+                    Some("Sonic Studio")
+                } else if text.contains("bang & olufsen") {
+                    Some("Bang & Olufsen")
+                } else {
+                    None
+                };
+                if let Some(name) = apo_name {
+                    detected = Some(name.to_string());
                     break;
                 }
             }
             idx += 1;
         }
         let _ = RegCloseKey(hkey);
-        found
+        detected
     }
 }
 
@@ -197,10 +208,10 @@ fn enumerate_flow(
                 && !lower.contains("bluetooth")
                 && !lower.contains("hands-free")
                 && !is_virtual_cable;
-            let has_nahimic_apo = if flow == eRender {
-                check_nahimic_apo_in_registry(&id)
+            let detected_apo = if flow == eRender {
+                detect_oem_apo_in_registry(&id)
             } else {
-                false
+                None
             };
 
             list.push(AudioDeviceInfo {
@@ -209,7 +220,7 @@ fn enumerate_flow(
                 name,
                 is_virtual_cable,
                 is_wired_headphone,
-                has_nahimic_apo,
+                detected_apo,
             });
         }
         Ok(list)
@@ -236,13 +247,10 @@ pub fn scan_audio_topology() -> Result<AudioTopology, String> {
     let render_devices = enumerate_flow(&enumerator, eRender, default_render_id.as_deref())?;
     let capture_devices = enumerate_flow(&enumerator, eCapture, default_capture_id.as_deref())?;
 
-    // Prefer "Headphones (Realtek(R) Audio)" first, then any wired headphone, then non-virtual default
+    // Prefer wired headphone first, then non-virtual default playback device (e.g., USB DAC)
     let preferred_headphone_id = render_devices
         .iter()
-        .find(|d| {
-            let l = d.name.to_ascii_lowercase();
-            l.contains("headphone") && l.contains("realtek")
-        })
+        .find(|d| d.is_wired_headphone && d.is_default)
         .or_else(|| render_devices.iter().find(|d| d.is_wired_headphone))
         .or_else(|| {
             render_devices

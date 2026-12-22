@@ -21,13 +21,13 @@ fn run_probe() -> i32 {
             println!("Render devices ({}):", topo.render_devices.len());
             for dev in &topo.render_devices {
                 println!(
-                    "  - [{}] {} | default={} | wired_hp={} | vb_cable={} | nahimic={}",
+                    "  - [{}] {} | default={} | wired_hp={} | vb_cable={} | apo={:?}",
                     dev.id,
                     dev.name,
                     dev.is_default,
                     dev.is_wired_headphone,
                     dev.is_virtual_cable,
-                    dev.has_nahimic_apo
+                    dev.detected_apo
                 );
             }
             println!("Capture devices ({}):", topo.capture_devices.len());
