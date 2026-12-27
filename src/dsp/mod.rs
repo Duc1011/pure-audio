@@ -7,7 +7,10 @@ pub mod spectrum;
 pub use spectrum::SPECTRUM_BINS;
 
 use crossfeed::Bs2bCrossfeed;
-use fir_eq::{build_mastering_tone_bands, estimate_auto_gain_db, EqBand, EqPreset, FirConvolver};
+use fir_eq::{
+    build_mastering_tone_bands, estimate_auto_gain_db, EqBand, EqPreset, FirConvolver,
+    FIR_BLOCK_SIZE, FIR_TAPS,
+};
 use limiter::TruePeakLimiter;
 use parking_lot::Mutex;
 use rand::{rngs::SmallRng, Rng, SeedableRng};
@@ -197,6 +200,10 @@ pub enum SampleQuantization {
     Pcm16,
 }
 
+/// Exact latency (in samples) of `FirConvolver` for non-empty EQ bands:
+/// `FIR_BLOCK_SIZE` input framing buffer + `FIR_TAPS / 2` symmetric linear-phase group delay.
+const FIR_DELAY_SAMPLES: usize = FIR_BLOCK_SIZE + FIR_TAPS / 2;
+
 /// Full 64-bit float (`f64`) audio processing pipeline.
 /// Pre-allocates scratch buffers so `process_frames` performs zero heap allocations.
 pub struct DspPipeline {
@@ -204,10 +211,15 @@ pub struct DspPipeline {
     fir_active: FirConvolver,
     fir_prev: FirConvolver,
     xfade_total: usize,
+    xfade_warmup: usize,
     xfade_remaining: usize,
+    dry_delay_l: Vec<f64>,
+    dry_delay_r: Vec<f64>,
+    dry_delay_pos: usize,
     crossfeed: Bs2bCrossfeed,
     limiter: TruePeakLimiter,
     resampler: StereoResampler,
+    dry_resampler: StereoResampler,
     spectrum: SpectrumAnalyzer,
     spectrum_bins: [f32; SPECTRUM_BINS],
     rng: SmallRng,
@@ -225,12 +237,18 @@ pub struct DspPipeline {
     current_boost_lin: f64,
     target_ab_gain_lin: f64,
     current_ab_gain_lin: f64,
+    target_ab_mix: f64,
+    ab_mix: f64,
     vol_smooth_coeff: f64,
     // Pre-allocated scratch buffers
     buf_l: Vec<f64>,
     buf_r: Vec<f64>,
+    dry_buf_l: Vec<f64>,
+    dry_buf_r: Vec<f64>,
     resamp_l: Vec<f64>,
     resamp_r: Vec<f64>,
+    dry_resamp_l: Vec<f64>,
+    dry_resamp_r: Vec<f64>,
 }
 
 impl DspPipeline {
@@ -244,15 +262,21 @@ impl DspPipeline {
             &bands,
             capture_rate as f64,
         );
+        let ab_mix = if initial.ab_bypass { 1.0 } else { 0.0 };
         let pipe = Self {
             capture_rate,
             fir_active: FirConvolver::new(&bands, capture_rate as f64),
             fir_prev: FirConvolver::new(&[], capture_rate as f64),
             xfade_total,
+            xfade_warmup: 0,
             xfade_remaining: 0,
+            dry_delay_l: vec![0.0; FIR_DELAY_SAMPLES],
+            dry_delay_r: vec![0.0; FIR_DELAY_SAMPLES],
+            dry_delay_pos: 0,
             crossfeed: Bs2bCrossfeed::new(output_rate as f64, 700.0, 4.5),
             limiter: TruePeakLimiter::new(output_rate as f64, -0.3),
             resampler: StereoResampler::new(capture_rate, output_rate),
+            dry_resampler: StereoResampler::new(capture_rate, output_rate),
             spectrum: SpectrumAnalyzer::new(output_rate as f64),
             spectrum_bins: [0.0_f32; SPECTRUM_BINS],
             rng: SmallRng::seed_from_u64(0x5EED_2026_CAFE_BABE),
@@ -269,11 +293,17 @@ impl DspPipeline {
             current_boost_lin: Self::boost_db_to_linear(initial.gain_boost_db),
             target_ab_gain_lin: ab_gain_lin,
             current_ab_gain_lin: ab_gain_lin,
+            target_ab_mix: ab_mix,
+            ab_mix,
             vol_smooth_coeff: (-1.0 / ((output_rate as f64) * 0.015)).exp(),
             buf_l: Vec::with_capacity(4096),
             buf_r: Vec::with_capacity(4096),
+            dry_buf_l: Vec::with_capacity(4096),
+            dry_buf_r: Vec::with_capacity(4096),
             resamp_l: Vec::with_capacity(8192),
             resamp_r: Vec::with_capacity(8192),
+            dry_resamp_l: Vec::with_capacity(8192),
+            dry_resamp_r: Vec::with_capacity(8192),
         };
         pipe
     }
@@ -319,18 +349,23 @@ impl DspPipeline {
         self.dither_enabled = settings.dither_enabled;
         self.target_volume_lin = Self::percent_to_linear(settings.volume_percent);
         self.target_boost_lin = Self::boost_db_to_linear(settings.gain_boost_db);
+        self.target_ab_mix = if self.ab_bypass { 1.0 } else { 0.0 };
 
         let preamp_db = settings.active_preamp_db();
         self.preamp_lin = 10.0_f64.powf(preamp_db / 20.0);
 
         let bands = settings.active_combined_bands();
         if force_kernel || bands != self.active_bands {
-            // Swap active convolver into fir_prev WITHOUT resetting fir_prev so ongoing overlap
-            // audio continues smoothly while fir_active builds the new kernel and crossfades in.
-            std::mem::swap(&mut self.fir_active, &mut self.fir_prev);
+            // Only swap fir_active into fir_prev when fir_active is already warm; if a rapid
+            // update arrives during warmup, preserve the currently audible warm fir_prev.
+            if self.xfade_warmup == 0 {
+                std::mem::swap(&mut self.fir_active, &mut self.fir_prev);
+            }
+            let is_identity = bands.is_empty();
             self.fir_active
                 .update_kernel(&bands, self.capture_rate as f64);
             self.active_bands = bands;
+            self.xfade_warmup = if is_identity { 0 } else { FIR_DELAY_SAMPLES };
             self.xfade_remaining = self.xfade_total;
         }
 
@@ -352,27 +387,56 @@ impl DspPipeline {
         let frames = interleaved_in.len() / 2;
         self.buf_l.clear();
         self.buf_r.clear();
+        self.dry_buf_l.clear();
+        self.dry_buf_r.clear();
+
+        let align_dry_to_fir = self.fir_enabled && !self.active_bands.is_empty();
 
         for i in 0..frames {
-            let mut l = interleaved_in[i * 2] as f64;
-            let mut r = interleaved_in[i * 2 + 1] as f64;
+            let raw_l = interleaved_in[i * 2] as f64;
+            let raw_r = interleaved_in[i * 2 + 1] as f64;
 
-            if !self.ab_bypass {
-                l *= self.preamp_lin;
-                r *= self.preamp_lin;
+            // Advance the pre-allocated stereo dry delay ring every sample so A/B bypass
+            // toggles stay warm and exactly time-aligned with the FIR path.
+            let delayed_l = self.dry_delay_l[self.dry_delay_pos];
+            let delayed_r = self.dry_delay_r[self.dry_delay_pos];
+            self.dry_delay_l[self.dry_delay_pos] = raw_l;
+            self.dry_delay_r[self.dry_delay_pos] = raw_r;
+            self.dry_delay_pos += 1;
+            if self.dry_delay_pos == FIR_DELAY_SAMPLES {
+                self.dry_delay_pos = 0;
+            }
 
-                if self.fir_enabled {
+            if align_dry_to_fir {
+                self.dry_buf_l.push(delayed_l);
+                self.dry_buf_r.push(delayed_r);
+            } else {
+                self.dry_buf_l.push(raw_l);
+                self.dry_buf_r.push(raw_r);
+            }
+
+            // Keep the FIR pipeline running continuously even during A/B bypass so returning
+            // to processed audio is instantaneous, phase-aligned, and dropout-free.
+            let mut l = raw_l * self.preamp_lin;
+            let mut r = raw_r * self.preamp_lin;
+
+            if self.fir_enabled {
+                if self.xfade_warmup > 0 {
+                    // Fill fir_active's 4096-sample FIR pipeline while outputting 100% fir_prev.
+                    let (prev_l, prev_r) = self.fir_prev.process_sample(l, r);
+                    let _ = self.fir_active.process_sample(l, r);
+                    l = prev_l;
+                    r = prev_r;
+                    self.xfade_warmup -= 1;
+                } else if self.xfade_remaining > 0 {
                     let (act_l, act_r) = self.fir_active.process_sample(l, r);
-                    if self.xfade_remaining > 0 {
-                        let (prev_l, prev_r) = self.fir_prev.process_sample(l, r);
-                        let t = 1.0 - (self.xfade_remaining as f64) / (self.xfade_total as f64);
-                        l = prev_l * (1.0 - t) + act_l * t;
-                        r = prev_r * (1.0 - t) + act_r * t;
-                        self.xfade_remaining -= 1;
-                    } else {
-                        l = act_l;
-                        r = act_r;
-                    }
+                    let (prev_l, prev_r) = self.fir_prev.process_sample(l, r);
+                    let t = 1.0 - (self.xfade_remaining as f64) / (self.xfade_total as f64);
+                    l = prev_l * (1.0 - t) + act_l * t;
+                    r = prev_r * (1.0 - t) + act_r * t;
+                    self.xfade_remaining -= 1;
+                } else {
+                    (l, r) = self.fir_active.process_sample(l, r);
                 }
             }
             self.buf_l.push(l);
@@ -384,9 +448,19 @@ impl DspPipeline {
             self.resamp_r.clear();
             self.resamp_l.extend_from_slice(&self.buf_l);
             self.resamp_r.extend_from_slice(&self.buf_r);
+            self.dry_resamp_l.clear();
+            self.dry_resamp_r.clear();
+            self.dry_resamp_l.extend_from_slice(&self.dry_buf_l);
+            self.dry_resamp_r.extend_from_slice(&self.dry_buf_r);
         } else {
             self.resampler
                 .process_stereo(&self.buf_l, &self.buf_r, &mut self.resamp_l, &mut self.resamp_r);
+            self.dry_resampler.process_stereo(
+                &self.dry_buf_l,
+                &self.dry_buf_r,
+                &mut self.dry_resamp_l,
+                &mut self.dry_resamp_r,
+            );
         }
 
         let mut peak_l = 0.0_f64;
@@ -394,23 +468,32 @@ impl DspPipeline {
         let mut sum_sq_l = 0.0_f64;
         let mut sum_sq_r = 0.0_f64;
 
-        let out_frames = self.resamp_l.len();
+        let out_frames = self.resamp_l.len().min(self.dry_resamp_l.len());
         for i in 0..out_frames {
-            let mut l = self.resamp_l[i];
-            let mut r = self.resamp_r[i];
+            let mut proc_l = self.resamp_l[i];
+            let mut proc_r = self.resamp_r[i];
 
             if self.crossfeed_enabled {
-                (l, r) = self.crossfeed.process_sample(l, r);
+                (proc_l, proc_r) = self.crossfeed.process_sample(proc_l, proc_r);
             }
 
-            // Smooth exponential volume + gain boost + A/B auto-gain ramp to prevent zipper noise
+            // Smooth exponential volume + gain boost + A/B auto-gain + A/B dry/wet mix ramp
             self.current_volume_lin = self.vol_smooth_coeff * self.current_volume_lin
                 + (1.0 - self.vol_smooth_coeff) * self.target_volume_lin;
             self.current_boost_lin = self.vol_smooth_coeff * self.current_boost_lin
                 + (1.0 - self.vol_smooth_coeff) * self.target_boost_lin;
             self.current_ab_gain_lin = self.vol_smooth_coeff * self.current_ab_gain_lin
                 + (1.0 - self.vol_smooth_coeff) * self.target_ab_gain_lin;
-            let gain = self.current_volume_lin * self.current_boost_lin * self.current_ab_gain_lin;
+            self.ab_mix = self.vol_smooth_coeff * self.ab_mix
+                + (1.0 - self.vol_smooth_coeff) * self.target_ab_mix;
+
+            let dry_l = self.dry_resamp_l[i] * self.current_ab_gain_lin;
+            let dry_r = self.dry_resamp_r[i] * self.current_ab_gain_lin;
+
+            let mut l = proc_l * (1.0 - self.ab_mix) + dry_l * self.ab_mix;
+            let mut r = proc_r * (1.0 - self.ab_mix) + dry_r * self.ab_mix;
+
+            let gain = self.current_volume_lin * self.current_boost_lin;
             l *= gain;
             r *= gain;
 
@@ -707,19 +790,23 @@ mod tests {
             out
         };
 
-        // Prime active FIR convolver into steady state
+        // Prime active FIR convolver into steady state and record steady-state RMS
         let mut prev_last = 0.0_f64;
+        let mut steady_rms = 0.0_f64;
         for _ in 0..16 {
             let block = make_sine_block(512);
             let (out_l, _) = pipe.process_frames(&block, &telem);
             prev_last = *out_l.last().unwrap();
+            steady_rms = (out_l.iter().map(|&v| v * v).sum::<f64>() / (out_l.len() as f64)).sqrt();
         }
+        assert!(steady_rms > 0.2, "Expected steady-state RMS > 0.2, got {steady_rms}");
 
-        // Switch from boosted tone to flat (identity) — must linearly crossfade over 20ms (960 samples)
+        // Switch from boosted tone to flat (identity) — no warmup needed, crossfade over 20ms (960 samples)
         settings.bass_db = 0.0;
         settings.vocal_db = 0.0;
         settings.treble_db = 0.0;
         pipe.apply_settings(&settings, false);
+        assert_eq!(pipe.xfade_warmup, 0);
         assert_eq!(pipe.xfade_remaining, 960);
 
         let mut max_delta = 0.0_f64;
@@ -728,6 +815,11 @@ mod tests {
             let block = make_sine_block(512);
             let (out_l, out_r) = pipe.process_frames(&block, &telem);
             assert_eq!(out_l.len(), out_r.len());
+            let block_rms = (out_l.iter().map(|&v| v * v).sum::<f64>() / (out_l.len() as f64)).sqrt();
+            assert!(
+                block_rms >= 0.5 * steady_rms,
+                "Silence gap detected during non-empty->empty crossfade on block {block_idx}: rms={block_rms}, steady={steady_rms}"
+            );
             for &s in out_l {
                 assert!(s.is_finite(), "Non-finite sample during crossfade on block {block_idx}");
                 let delta = (s - last_sample).abs();
@@ -736,24 +828,31 @@ mod tests {
                 }
                 last_sample = s;
             }
+            steady_rms = block_rms;
         }
         assert_eq!(pipe.xfade_remaining, 0);
-        // Continuous 1kHz sine at 48kHz has max slope ~2*pi*1000/48000*0.5 ~ 0.066;
-        // smooth linear crossfade must never produce a sharp click/step jump.
         assert!(
             max_delta < 0.15,
             "Click detected during FIR crossfade: max_delta={max_delta}"
         );
 
-        // Now verify switching back to non-empty bands also triggers crossfade with no click
+        // Now verify switching empty -> non-empty warms up fir_active for 4096 samples while
+        // outputting 100% fir_prev, then crossfades with zero silence gap and zero click.
         settings.bass_db = -3.0;
         settings.treble_db = 3.0;
         pipe.apply_settings(&settings, false);
+        assert_eq!(pipe.xfade_warmup, FIR_DELAY_SAMPLES);
         assert_eq!(pipe.xfade_remaining, 960);
+
         let mut max_delta2 = 0.0_f64;
-        for _ in 0..4 {
+        for block_idx in 0..12 {
             let block = make_sine_block(512);
             let (out_l, _) = pipe.process_frames(&block, &telem);
+            let block_rms = (out_l.iter().map(|&v| v * v).sum::<f64>() / (out_l.len() as f64)).sqrt();
+            assert!(
+                block_rms >= 0.5 * steady_rms,
+                "Silence gap detected during empty->non-empty crossfade on block {block_idx}: rms={block_rms}, steady={steady_rms}"
+            );
             for &s in out_l {
                 assert!(s.is_finite());
                 let delta = (s - last_sample).abs();
@@ -763,9 +862,51 @@ mod tests {
                 last_sample = s;
             }
         }
+        assert_eq!(pipe.xfade_warmup, 0);
+        assert_eq!(pipe.xfade_remaining, 0);
         assert!(
             max_delta2 < 0.15,
-            "Click detected during non-empty FIR crossfade: max_delta2={max_delta2}"
+            "Click detected during empty->non-empty FIR crossfade: max_delta2={max_delta2}"
+        );
+
+        // Finally verify switching non-empty -> non-empty warms up phase-aligned with zero gap/click.
+        let mut prev_steady_rms = 0.0_f64;
+        for _ in 0..4 {
+            let block = make_sine_block(512);
+            let (out_l, _) = pipe.process_frames(&block, &telem);
+            last_sample = *out_l.last().unwrap();
+            prev_steady_rms = (out_l.iter().map(|&v| v * v).sum::<f64>() / (out_l.len() as f64)).sqrt();
+        }
+        settings.bass_db = 4.0;
+        settings.vocal_db = 1.5;
+        settings.treble_db = 2.0;
+        pipe.apply_settings(&settings, false);
+        assert_eq!(pipe.xfade_warmup, FIR_DELAY_SAMPLES);
+        assert_eq!(pipe.xfade_remaining, 960);
+
+        let mut max_delta3 = 0.0_f64;
+        for block_idx in 0..12 {
+            let block = make_sine_block(512);
+            let (out_l, _) = pipe.process_frames(&block, &telem);
+            let block_rms = (out_l.iter().map(|&v| v * v).sum::<f64>() / (out_l.len() as f64)).sqrt();
+            assert!(
+                block_rms >= 0.5 * prev_steady_rms,
+                "Silence gap detected during non-empty->non-empty crossfade on block {block_idx}: rms={block_rms}, steady={prev_steady_rms}"
+            );
+            for &s in out_l {
+                assert!(s.is_finite());
+                let delta = (s - last_sample).abs();
+                if delta > max_delta3 {
+                    max_delta3 = delta;
+                }
+                last_sample = s;
+            }
+        }
+        assert_eq!(pipe.xfade_warmup, 0);
+        assert_eq!(pipe.xfade_remaining, 0);
+        assert!(
+            max_delta3 < 0.15,
+            "Click detected during non-empty->non-empty FIR crossfade: max_delta3={max_delta3}"
         );
     }
 
@@ -847,5 +988,139 @@ mod tests {
         settings.ab_bypass = false;
         pipe.apply_settings(&settings, false);
         assert!((pipe.target_ab_gain_lin - 1.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn test_ab_bypass_bypasses_crossfeed_and_is_time_aligned() {
+        let sr = 48000.0_f64;
+
+        // 1. Verify Bs2bCrossfeed is completely bypassed when ab_bypass = true
+        let mut settings = DspSettings {
+            bass_db: 4.0,
+            fir_eq_enabled: true,
+            crossfeed_enabled: true,
+            limiter_enabled: false,
+            dither_enabled: false,
+            volume_percent: 100.0,
+            gain_boost_db: 0.0,
+            ab_bypass: false,
+            ..DspSettings::default()
+        };
+        let mut pipe = DspPipeline::new(48000, 48000, &settings);
+        let telem = AudioTelemetry::default();
+
+        let mut sample_idx = 0usize;
+        let mut make_hard_left_block = |frames: usize| -> Vec<f32> {
+            let mut out = Vec::with_capacity(frames * 2);
+            for _ in 0..frames {
+                let l = (0.5 * (2.0 * std::f64::consts::PI * 500.0 * (sample_idx as f64) / sr).sin()) as f32;
+                out.push(l);
+                out.push(0.0);
+                sample_idx += 1;
+            }
+            out
+        };
+
+        // Prime processed path (FIR + crossfeed)
+        let mut proc_rms_r = 0.0_f64;
+        for _ in 0..16 {
+            let block = make_hard_left_block(512);
+            let (_, out_r) = pipe.process_frames(&block, &telem);
+            proc_rms_r = (out_r.iter().map(|&v| v * v).sum::<f64>() / (out_r.len() as f64)).sqrt();
+        }
+        assert!(
+            proc_rms_r > 0.02,
+            "Expected audible crossfeed bleed on R channel before A/B bypass, got rms_r={proc_rms_r}"
+        );
+
+        // Engage A/B bypass and allow 15ms ab_mix ramp to fully settle (~213 ms = 20 x 512 frames)
+        settings.ab_bypass = true;
+        pipe.apply_settings(&settings, false);
+        let mut bypass_peak_l = 0.0_f64;
+        let mut bypass_peak_r = 0.0_f64;
+        for _ in 0..20 {
+            let block = make_hard_left_block(512);
+            let (out_l, out_r) = pipe.process_frames(&block, &telem);
+            bypass_peak_l = out_l.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+            bypass_peak_r = out_r.iter().fold(0.0_f64, |a, &b| a.max(b.abs()));
+        }
+        assert!(
+            bypass_peak_l > 0.3,
+            "Expected strong L channel during A/B bypass, got {bypass_peak_l}"
+        );
+        assert!(
+            bypass_peak_r < 1e-4,
+            "Expected crossfeed to be bypassed on R channel during A/B bypass, got peak_r={bypass_peak_r}"
+        );
+
+        // 2. Verify exact time alignment between FIR path and A/B bypassed dry delay ring
+        let impulse_settings = DspSettings {
+            fir_eq_enabled: true,
+            use_autoeq: true,
+            custom_bands: vec![EqBand {
+                freq_hz: 1000.0,
+                gain_db: 3.0,
+                q: 1.0,
+                filter_type: fir_eq::FilterType::Peaking,
+            }],
+            preamp_db: 0.0,
+            crossfeed_enabled: false,
+            limiter_enabled: false,
+            dither_enabled: false,
+            volume_percent: 100.0,
+            gain_boost_db: 0.0,
+            ab_bypass: false,
+            ..DspSettings::default()
+        };
+        let mut bypassed_settings = impulse_settings.clone();
+        bypassed_settings.ab_bypass = true;
+
+        let mut pipe_wet = DspPipeline::new(48000, 48000, &impulse_settings);
+        let mut pipe_dry = DspPipeline::new(48000, 48000, &bypassed_settings);
+
+        let impulse_pos = 500usize;
+        let total_frames = 8192usize;
+        let mut wet_out = Vec::with_capacity(total_frames);
+        let mut dry_out = Vec::with_capacity(total_frames);
+        let mut pos = 0usize;
+        while pos < total_frames {
+            let chunk = 512.min(total_frames - pos);
+            let mut input = vec![0.0_f32; chunk * 2];
+            if impulse_pos >= pos && impulse_pos < pos + chunk {
+                let off = (impulse_pos - pos) * 2;
+                input[off] = 0.5;
+                input[off + 1] = 0.5;
+            }
+            let (wl, _) = pipe_wet.process_frames(&input, &telem);
+            let (dl, _) = pipe_dry.process_frames(&input, &telem);
+            wet_out.extend_from_slice(wl);
+            dry_out.extend_from_slice(dl);
+            pos += chunk;
+        }
+
+        let wet_peak_idx = wet_out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .unwrap()
+            .0;
+        let dry_peak_idx = dry_out
+            .iter()
+            .enumerate()
+            .max_by(|a, b| a.1.abs().partial_cmp(&b.1.abs()).unwrap())
+            .unwrap()
+            .0;
+
+        assert_eq!(
+            dry_peak_idx,
+            impulse_pos + FIR_DELAY_SAMPLES,
+            "Dry delay ring peak misaligned: expected {}, got {}",
+            impulse_pos + FIR_DELAY_SAMPLES,
+            dry_peak_idx
+        );
+        assert_eq!(
+            wet_peak_idx, dry_peak_idx,
+            "A/B bypass not time-aligned with FIR path: wet_peak_idx={wet_peak_idx}, dry_peak_idx={dry_peak_idx}"
+        );
     }
 }

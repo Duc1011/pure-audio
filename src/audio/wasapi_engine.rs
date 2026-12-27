@@ -20,6 +20,7 @@ use windows::Win32::Media::Audio::{
     WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
+use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
@@ -127,6 +128,14 @@ fn open_device_by_id(device_id: &str) -> Result<IMMDevice, String> {
     }
 }
 
+fn format_rate_khz(rate: u32) -> String {
+    if rate % 1000 == 0 {
+        format!("{} kHz", rate / 1000)
+    } else {
+        format!("{:.1} kHz", rate as f32 / 1000.0)
+    }
+}
+
 /// Probes and initializes WASAPI Exclusive Mode on `device`, prioritizing 24-bit integer PCM
 /// and matching `preferred_rate` first, while properly handling `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED`.
 pub fn init_exclusive_render(
@@ -135,7 +144,7 @@ pub fn init_exclusive_render(
     use_event_callback: bool,
 ) -> Result<(IAudioClient, NegotiatedFormat, Option<HANDLE>), String> {
     let mut candidate_rates = vec![preferred_rate];
-    for &r in &[96000u32, 48000, 44100] {
+    for &r in &[192000u32, 176400, 96000, 88200, 48000, 44100] {
         if !candidate_rates.contains(&r) {
             candidate_rates.push(r);
         }
@@ -716,6 +725,19 @@ impl PureAudioEngine {
         })
     }
 
+    pub fn is_resampling(&self) -> bool {
+        self.capture_rate != self.negotiated_format.sample_rate
+    }
+
+    pub fn signal_chain_summary(&self) -> String {
+        let in_khz = format_rate_khz(self.capture_rate);
+        let out_khz = format_rate_khz(self.negotiated_format.sample_rate);
+        format!(
+            "In {in_khz} (f32) -> DSP {out_khz} (f64) -> Out {}-bit/{out_khz} Exclusive",
+            self.negotiated_format.valid_bits
+        )
+    }
+
     pub fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
 
@@ -773,6 +795,20 @@ fn run_capture_loop(
         let channels = (*mix_ptr).nChannels as usize;
         let bits = (*mix_ptr).wBitsPerSample;
         let format_tag = (*mix_ptr).wFormatTag;
+        let (is_float, is_pcm_int) = if format_tag == 3 {
+            (true, false)
+        } else if format_tag == (WAVE_FORMAT_PCM as u16) {
+            (false, true)
+        } else if format_tag == WAVE_FORMAT_EXTENSIBLE_TAG && (*mix_ptr).cbSize >= 22 {
+            let ext_ptr = mix_ptr as *const WAVEFORMATEXTENSIBLE;
+            let subformat = std::ptr::addr_of!((*ext_ptr).SubFormat).read_unaligned();
+            (
+                subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                subformat == KSDATAFORMAT_SUBTYPE_PCM,
+            )
+        } else {
+            (false, false)
+        };
 
         let flags = if use_loopback {
             AUDCLNT_STREAMFLAGS_LOOPBACK
@@ -812,7 +848,6 @@ fn run_capture_loop(
         let _ = ready_tx.send(Ok(()));
 
         let mut temp_stereo: Vec<f32> = Vec::with_capacity(8192);
-        let is_float = format_tag == 3 || format_tag == WAVE_FORMAT_EXTENSIBLE_TAG;
 
         while !stop_flag.load(Ordering::Acquire) {
             if let Some(ev) = ev_opt {
@@ -852,7 +887,19 @@ fn run_capture_loop(
                         temp_stereo.push(l);
                         temp_stereo.push(r);
                     }
-                } else if bits == 16 {
+                } else if bits == 32 && is_pcm_int {
+                    let samples = std::slice::from_raw_parts(data_ptr as *const i32, nf * channels);
+                    for f in 0..nf {
+                        let l = (samples[f * channels] as f32) / 2147483648.0;
+                        let r = if channels >= 2 {
+                            (samples[f * channels + 1] as f32) / 2147483648.0
+                        } else {
+                            l
+                        };
+                        temp_stereo.push(l);
+                        temp_stereo.push(r);
+                    }
+                } else if bits == 16 && is_pcm_int {
                     let samples = std::slice::from_raw_parts(data_ptr as *const i16, nf * channels);
                     for f in 0..nf {
                         let l = (samples[f * channels] as f32) / 32768.0;

@@ -1,22 +1,68 @@
 use std::f64::consts::PI;
 
+const OVERSAMPLE: usize = 4;
+const TAPS_PER_PHASE: usize = 12;
+
 /// 4x Oversampled True-Peak Limiter in 64-bit float (`f64`).
-/// Prevents inter-sample overs and digital clipping before hitting the output DAC.
+/// Uses an ITU-R BS.1770-4 style 4x polyphase Blackman-windowed sinc FIR peak detector
+/// (12 taps per phase = 48-tap prototype) to prevent inter-sample overs and digital clipping
+/// before hitting the output DAC.
 pub struct TruePeakLimiter {
     ceiling_lin: f64,
     gain: f64,
     attack_coeff: f64,
     release_coeff: f64,
-    // Previous 3 stereo samples for Catmull-Rom cubic 4x inter-sample peak estimation
-    hist_l: [f64; 3],
-    hist_r: [f64; 3],
-    // Small lookahead delay (1ms) so attack clamps peaks cleanly without hard clipping
+    // Precomputed 4-phase x 12-tap windowed-sinc FIR interpolation coefficients
+    polyphase_coeffs: [[f64; TAPS_PER_PHASE]; OVERSAMPLE],
+    // 12-sample circular history per channel for 4x polyphase peak estimation
+    hist_l: [f64; TAPS_PER_PHASE],
+    hist_r: [f64; TAPS_PER_PHASE],
+    hist_idx: usize,
+    // Small lookahead delay (1.5ms) so attack clamps peaks cleanly without hard clipping
     delay_l: Vec<f64>,
     delay_r: Vec<f64>,
     delay_idx: usize,
 }
 
 impl TruePeakLimiter {
+    fn build_polyphase_coeffs() -> [[f64; TAPS_PER_PHASE]; OVERSAMPLE] {
+        let mut coeffs = [[0.0_f64; TAPS_PER_PHASE]; OVERSAMPLE];
+        let half_width = (TAPS_PER_PHASE / 2) as f64; // 6.0
+
+        for (p, phase) in coeffs.iter_mut().enumerate() {
+            let frac = (p as f64) / (OVERSAMPLE as f64);
+            let mut sum = 0.0_f64;
+            for (k, tap) in phase.iter_mut().enumerate() {
+                // Center tap k = 5 aligns with fractional delay p / 4
+                let t = (k as f64 - 5.0) - frac;
+                let sinc = if t.abs() < 1e-12 {
+                    1.0
+                } else {
+                    let pt = PI * t;
+                    pt.sin() / pt
+                };
+                // Zero-phase Blackman window across [-6, +6]
+                let window = if t.abs() >= half_width {
+                    0.0
+                } else {
+                    let wt = PI * t / half_width;
+                    0.42 + 0.5 * wt.cos() + 0.08 * (2.0 * wt).cos()
+                };
+                let h = sinc * window;
+                *tap = h;
+                sum += h;
+            }
+            // Normalize each phase to exact unity DC gain
+            if sum.abs() > 1e-12 {
+                let inv_sum = 1.0 / sum;
+                for tap in phase.iter_mut() {
+                    *tap *= inv_sum;
+                }
+            }
+        }
+        coeffs
+    }
+
     pub fn new(sample_rate: f64, ceiling_db: f64) -> Self {
         let sr = sample_rate.max(8000.0);
         let lookahead_samples = ((sr * 0.0015).round() as usize).clamp(16, 512);
@@ -28,8 +74,10 @@ impl TruePeakLimiter {
             gain: 1.0,
             attack_coeff,
             release_coeff,
-            hist_l: [0.0; 3],
-            hist_r: [0.0; 3],
+            polyphase_coeffs: Self::build_polyphase_coeffs(),
+            hist_l: [0.0; TAPS_PER_PHASE],
+            hist_r: [0.0; TAPS_PER_PHASE],
+            hist_idx: 0,
             delay_l: vec![0.0; lookahead_samples],
             delay_r: vec![0.0; lookahead_samples],
             delay_idx: 0,
@@ -45,41 +93,50 @@ impl TruePeakLimiter {
     #[allow(dead_code)]
     pub fn reset(&mut self) {
         self.gain = 1.0;
-        self.hist_l = [0.0; 3];
-        self.hist_r = [0.0; 3];
+        self.hist_l = [0.0; TAPS_PER_PHASE];
+        self.hist_r = [0.0; TAPS_PER_PHASE];
+        self.hist_idx = 0;
         self.delay_l.fill(0.0);
         self.delay_r.fill(0.0);
         self.delay_idx = 0;
     }
 
     #[inline]
-    fn estimate_4x_peak(y0: f64, y1: f64, y2: f64, y3: f64) -> f64 {
-        let mut peak = y1.abs().max(y2.abs());
-        // Catmull-Rom spline at t = 0.25, 0.5, 0.75 between y1 and y2
-        let a = -0.5 * y0 + 1.5 * y1 - 1.5 * y2 + 0.5 * y3;
-        let b = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
-        let c = -0.5 * y0 + 0.5 * y2;
-        let d = y1;
+    fn estimate_4x_peak(&self, hist: &[f64; TAPS_PER_PHASE]) -> f64 {
+        // Phase 0 matches the exact sample instant at center tap k = 5
+        let mut center = self.hist_idx + 5;
+        if center >= TAPS_PER_PHASE {
+            center -= TAPS_PER_PHASE;
+        }
+        let mut peak = hist[center].abs();
 
-        for &t in &[0.25_f64, 0.5_f64, 0.75_f64] {
-            let val = ((a * t + b) * t + c) * t + d;
-            peak = peak.max(val.abs());
+        // Phases 1, 2, 3 evaluate fractional inter-sample instants 0.25, 0.50, 0.75
+        for phase in &self.polyphase_coeffs[1..] {
+            let mut acc = 0.0_f64;
+            let mut pos = self.hist_idx;
+            for &coeff in phase {
+                acc += coeff * hist[pos];
+                pos += 1;
+                if pos == TAPS_PER_PHASE {
+                    pos = 0;
+                }
+            }
+            peak = peak.max(acc.abs());
         }
         peak
     }
 
     #[inline]
     pub fn process_sample(&mut self, l: f64, r: f64) -> (f64, f64) {
-        let tp_l = Self::estimate_4x_peak(self.hist_l[0], self.hist_l[1], self.hist_l[2], l);
-        let tp_r = Self::estimate_4x_peak(self.hist_r[0], self.hist_r[1], self.hist_r[2], r);
+        self.hist_l[self.hist_idx] = l;
+        self.hist_r[self.hist_idx] = r;
+        self.hist_idx += 1;
+        if self.hist_idx == TAPS_PER_PHASE {
+            self.hist_idx = 0;
+        }
 
-        self.hist_l[0] = self.hist_l[1];
-        self.hist_l[1] = self.hist_l[2];
-        self.hist_l[2] = l;
-
-        self.hist_r[0] = self.hist_r[1];
-        self.hist_r[1] = self.hist_r[2];
-        self.hist_r[2] = r;
+        let tp_l = self.estimate_4x_peak(&self.hist_l);
+        let tp_r = self.estimate_4x_peak(&self.hist_r);
 
         let peak = tp_l.max(tp_r);
         let desired_gain = if peak > self.ceiling_lin {
@@ -103,7 +160,6 @@ impl TruePeakLimiter {
         // Hard safety clamp at ceiling in case of instantaneous transient faster than lookahead
         let out_l = (dl * self.gain).clamp(-self.ceiling_lin, self.ceiling_lin);
         let out_r = (dr * self.gain).clamp(-self.ceiling_lin, self.ceiling_lin);
-        let _ = PI; // keep import clean if needed later
         (out_l, out_r)
     }
 }
@@ -129,5 +185,30 @@ mod tests {
             "Limiter exceeded ceiling: max_out={max_out}, ceiling={ceiling}"
         );
         assert!(max_out > ceiling * 0.7, "Limiter over-attenuated signal: {max_out}");
+    }
+
+    #[test]
+    fn test_true_peak_bs1770_fs4_accuracy() {
+        let sr = 48000.0;
+        let freq = 12000.0; // fs / 4
+        let true_amp = 0.966_f64;
+        let mut lim = TruePeakLimiter::new(sr, -0.1);
+        let mut max_tp = 0.0_f64;
+
+        for i in 0..200 {
+            let s = true_amp * (2.0 * PI * freq * (i as f64) / sr + PI / 4.0).sin();
+            lim.hist_l[lim.hist_idx] = s;
+            lim.hist_idx = (lim.hist_idx + 1) % TAPS_PER_PHASE;
+            if i >= 24 {
+                let tp = lim.estimate_4x_peak(&lim.hist_l);
+                max_tp = max_tp.max(tp);
+            }
+        }
+
+        let err_db = 20.0 * (max_tp / true_amp).log10();
+        assert!(
+            err_db.abs() <= 0.15,
+            "True peak estimation error too large: max_tp={max_tp:.6}, exact={true_amp:.6}, err_db={err_db:+.4}"
+        );
     }
 }

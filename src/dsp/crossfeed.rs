@@ -42,30 +42,20 @@ impl Bs2bCrossfeed {
         let fc = fcut_hz.clamp(200.0, 2000.0);
         let feed_ratio = 10.0_f64.powf(feed_db.clamp(1.0, 15.0) / 20.0);
 
-        // Low-pass filter for crossfeed channel (simulates head-shadowing delay/attenuation)
-        let g_lo = 1.0 / (feed_ratio + 1.0);
-        let x_lo = (-2.0 * PI * fc / sr).exp();
-        self.a0_lo = g_lo * (1.0 - x_lo);
-        self.b1_lo = x_lo;
+        // Exact complementary unity-sum 1st-order BS2B crossfeed:
+        // H_lo(z) = a0_lo / (1 - x*z^-1), H_hi(z) = (a0_hi + a1_hi*z^-1) / (1 - x*z^-1)
+        // with b1_lo = b1_hi = x, a0_lo = g_lo*(1-x), a0_hi = 1 - g_lo*(1-x), a1_hi = -x,
+        // so H_hi(z) + H_lo(z) == 1.0 at ALL frequencies (0 dB mono coloration, 0 deg phase error).
+        let x = (-2.0 * PI * fc / sr).exp();
+        let g_lo = 1.0 / (1.0 + feed_ratio);
 
-        // High-shelf boost on direct channel to preserve tonal balance
-        let fc_hi = fc * (feed_ratio / (feed_ratio - 1.0)).max(1.05);
-        let g_hi = 1.0 - g_lo;
-        let x_hi = (-2.0 * PI * fc_hi / sr).exp();
-        let norm = 1.0 / (1.0 - x_hi + g_hi * (1.0 + x_hi));
-        // Simple 1st-order shelf approximation normalized to unit DC gain + gentle HF lift
-        let _ = norm;
-        self.b1_hi = x_hi;
-        self.a0_hi = 1.0 - g_lo * (1.0 - x_hi);
-        self.a1_hi = -x_hi * (1.0 - g_lo * 0.5);
-        // Normalize DC gain to ~1.0 when combined with crossfeed
-        let dc_gain = (self.a0_hi + self.a1_hi) / (1.0 - self.b1_hi);
-        let target_direct_dc = 1.0 - g_lo;
-        if dc_gain.abs() > 1e-9 {
-            let scale = target_direct_dc / dc_gain;
-            self.a0_hi *= scale;
-            self.a1_hi *= scale;
-        }
+        self.b1_lo = x;
+        self.a0_lo = g_lo * (1.0 - x);
+
+        self.b1_hi = x;
+        self.a0_hi = 1.0 - g_lo * (1.0 - x);
+        self.a1_hi = -x;
+
         self.reset();
     }
 
@@ -114,5 +104,39 @@ mod tests {
             last_l = ol;
         }
         assert!((last_l - 0.5).abs() < 1e-3, "last_l={last_l}");
+    }
+
+    #[test]
+    fn test_crossfeed_mono_flat_across_spectrum() {
+        let sr = 48000.0;
+        let freqs = [50.0, 200.0, 700.0, 2000.0, 5000.0, 10000.0, 18000.0];
+
+        for &freq in &freqs {
+            let mut cf = Bs2bCrossfeed::new(sr, 700.0, 4.5);
+            let mut in_sq = 0.0_f64;
+            let mut out_sq = 0.0_f64;
+            let mut max_phase_diff = 0.0_f64;
+
+            for i in 0..8000 {
+                let s = 0.5 * (2.0 * PI * freq * (i as f64) / sr).sin();
+                let (ol, or) = cf.process_sample(s, s);
+                assert!((ol - or).abs() < 1e-12, "freq={freq}: L/R mismatch {ol} vs {or}");
+                if i >= 4000 {
+                    in_sq += s * s;
+                    out_sq += ol * ol;
+                    max_phase_diff = max_phase_diff.max((ol - s).abs());
+                }
+            }
+
+            let gain_db = 20.0 * (out_sq.sqrt() / in_sq.sqrt()).log10();
+            assert!(
+                gain_db.abs() <= 0.15,
+                "freq={freq} Hz: mono gain deviation {gain_db:+.4} dB exceeds +/-0.15 dB"
+            );
+            assert!(
+                max_phase_diff < 1e-9,
+                "freq={freq} Hz: mono waveform/phase error {max_phase_diff:.3e}"
+            );
+        }
     }
 }

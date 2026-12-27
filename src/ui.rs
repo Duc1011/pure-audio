@@ -806,6 +806,93 @@ impl PureAudioApp {
         });
     }
 
+    /// Compact 1-line signal telemetry strip showing live In -> DSP -> Out chain & resampler status.
+    fn draw_signal_telemetry_strip(&self, ui: &mut egui::Ui) {
+        let (chain_txt, chain_color, badge_txt, badge_bg, badge_stroke, badge_fg, dot_col) =
+            if let Some(ref eng) = self.engine {
+                let (b_txt, b_bg, b_stroke, b_fg, d_col) = if eng.is_resampling() {
+                    (
+                        "Resampler: Active (Sinc f64)",
+                        AMBER.gamma_multiply(0.20),
+                        AMBER.gamma_multiply(0.75),
+                        egui::Color32::from_rgb(254, 243, 199),
+                        AMBER,
+                    )
+                } else {
+                    (
+                        "Resampler: Bypassed",
+                        egui::Color32::from_rgb(13, 51, 40),
+                        EMERALD.gamma_multiply(0.65),
+                        EMERALD_BRIGHT,
+                        EMERALD_BRIGHT,
+                    )
+                };
+                (
+                    eng.signal_chain_summary(),
+                    TEXT_PRIMARY,
+                    b_txt,
+                    b_bg,
+                    b_stroke,
+                    b_fg,
+                    d_col,
+                )
+            } else {
+                (
+                    "In -- (f32) -> DSP -- (f64) -> Out -- Exclusive".to_string(),
+                    TEXT_MUTED,
+                    "Sẵn sàng · Chưa kích hoạt",
+                    CARD_BG,
+                    CARD_BORDER,
+                    TEXT_MUTED,
+                    egui::Color32::from_rgb(100, 116, 139),
+                )
+            };
+
+        egui::Frame::none()
+            .fill(CARD_INNER_BG)
+            .stroke(egui::Stroke::new(1.0_f32, CARD_BORDER))
+            .rounding(7.0)
+            .inner_margin(egui::Margin::symmetric(8.0, 5.0))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    egui::Frame::none()
+                        .fill(badge_bg)
+                        .stroke(egui::Stroke::new(1.0_f32, badge_stroke))
+                        .rounding(10.0)
+                        .inner_margin(egui::Margin::symmetric(7.0, 2.0))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.spacing_mut().item_spacing.x = 4.0;
+                                let (dr, _) = ui.allocate_exact_size(
+                                    egui::vec2(6.0, 6.0),
+                                    egui::Sense::hover(),
+                                );
+                                ui.painter().circle_filled(dr.center(), 2.8, dot_col);
+                                ui.label(
+                                    egui::RichText::new(badge_txt)
+                                        .size(9.8)
+                                        .strong()
+                                        .color(badge_fg),
+                                );
+                            });
+                        });
+
+                    ui.add_space(6.0);
+                    ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                        ui.add(
+                            egui::Label::new(
+                                egui::RichText::new(chain_txt)
+                                    .size(10.0)
+                                    .color(chain_color),
+                            )
+                            .truncate(),
+                        );
+                    });
+                });
+            });
+    }
+
     fn draw_dsp_toggle_card(
         ui: &mut egui::Ui,
         title: &str,
@@ -1241,6 +1328,8 @@ impl eframe::App for PureAudioApp {
                                                     self.dsp_control.telemetry.snapshot();
                                                 Self::draw_led_meter(ui, "L", pl, rl);
                                                 Self::draw_led_meter(ui, "R", pr, rr);
+                                                ui.add_space(4.0);
+                                                self.draw_signal_telemetry_strip(ui);
                                                 if xruns > 0 {
                                                     ui.label(
                                                         egui::RichText::new(format!(
