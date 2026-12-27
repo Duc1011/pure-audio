@@ -1,4 +1,6 @@
-use crate::audio::devices::{scan_audio_topology, AudioDeviceInfo, AudioTopology};
+use crate::audio::devices::{
+    recover_from_previous_crash, scan_audio_topology, AudioDeviceInfo, AudioTopology,
+};
 use crate::audio::wasapi_engine::{play_exclusive_test_chime, PureAudioEngine};
 use crate::dsp::fir_eq::{compute_eq_curve_db, parse_autoeq_txt, EqPreset};
 use crate::dsp::{DspSettings, SharedDspControl};
@@ -24,19 +26,10 @@ const AMBER: egui::Color32 = egui::Color32::from_rgb(245, 158, 11);
 const RED_LED: egui::Color32 = egui::Color32::from_rgb(239, 68, 68);
 const VIOLET: egui::Color32 = egui::Color32::from_rgb(139, 92, 246);
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct AppConfig {
     pub dsp: DspSettings,
     pub selected_headphone_id: Option<String>,
-}
-
-impl Default for AppConfig {
-    fn default() -> Self {
-        Self {
-            dsp: DspSettings::default(),
-            selected_headphone_id: None,
-        }
-    }
 }
 
 fn legacy_config_path() -> Option<PathBuf> {
@@ -123,6 +116,7 @@ impl PureAudioApp {
         install_vietnamese_fonts(&cc.egui_ctx);
         Self::apply_studio_theme(&cc.egui_ctx);
 
+        let recovered_msg = recover_from_previous_crash();
         let mut config = load_config();
         let topology = scan_audio_topology().ok();
         if config.selected_headphone_id.is_none() {
@@ -138,7 +132,8 @@ impl PureAudioApp {
             topology,
             dsp_control,
             engine: None,
-            status_msg: "Sẵn sàng kích hoạt đường truyền 64-bit Exclusive".into(),
+            status_msg: recovered_msg
+                .unwrap_or_else(|| "Sẵn sàng kích hoạt đường truyền 64-bit Exclusive".into()),
             error_msg: None,
             last_scan: Instant::now(),
             active_format_str: None,
@@ -209,10 +204,15 @@ impl PureAudioApp {
 
     fn toggle_optimizer(&mut self) {
         if let Some(mut eng) = self.engine.take() {
-            eng.stop();
+            let stop_warning = eng.stop();
             self.active_format_str = None;
-            self.error_msg = None;
-            self.status_msg = "Đã tắt — Khôi phục loa mặc định Windows".into();
+            if let Some(warn) = stop_warning {
+                self.error_msg = Some(warn);
+                self.status_msg = "Đã dừng âm thanh — còn cảnh báo khôi phục".into();
+            } else {
+                self.error_msg = None;
+                self.status_msg = "Đã tắt — Khôi phục loa mặc định Windows".into();
+            }
             self.refresh_topology();
             return;
         }
@@ -257,9 +257,16 @@ impl PureAudioApp {
                     eng.negotiated_format.valid_bits, rate_str
                 );
                 self.active_format_str = Some(fmt_str);
+                let vol_note = if eng.hw_vol_verified {
+                    "HW Vol 100% đã xác minh"
+                } else if eng.hw_vol_partial {
+                    "HW Vol chỉnh một phần (có thiết bị mute/chưa xác minh)"
+                } else {
+                    "Giữ nguyên âm lượng/mute phần cứng"
+                };
+                self.status_msg = format!("Pure 64-bit DSP + WASAPI Exclusive ({vol_note})");
                 self.engine = Some(eng);
                 self.error_msg = None;
-                self.status_msg = "Pure 64-bit DSP + WASAPI Exclusive (HW Vol 100%)".into();
             }
             Err(e) => {
                 self.error_msg = Some(e);
@@ -812,7 +819,7 @@ impl PureAudioApp {
             if let Some(ref eng) = self.engine {
                 let (b_txt, b_bg, b_stroke, b_fg, d_col) = if eng.is_resampling() {
                     (
-                        "Resampler: Active (Sinc f64)",
+                        "Internal SRC: Active (FFT f64)",
                         AMBER.gamma_multiply(0.20),
                         AMBER.gamma_multiply(0.75),
                         egui::Color32::from_rgb(254, 243, 199),
@@ -820,7 +827,7 @@ impl PureAudioApp {
                     )
                 } else {
                     (
-                        "Resampler: Bypassed",
+                        "Internal SRC: Bypassed",
                         egui::Color32::from_rgb(13, 51, 40),
                         EMERALD.gamma_multiply(0.65),
                         EMERALD_BRIGHT,
@@ -838,7 +845,7 @@ impl PureAudioApp {
                 )
             } else {
                 (
-                    "In -- (f32) -> DSP -- (f64) -> Out -- Exclusive".to_string(),
+                    "Capture -- -> DSP -- (f64) -> Out -- Exclusive".to_string(),
                     TEXT_MUTED,
                     "Sẵn sàng · Chưa kích hoạt",
                     CARD_BG,
@@ -1044,10 +1051,13 @@ impl eframe::App for PureAudioApp {
                                         let hw_text = match &hp_info {
                                             Some(hp) => match &hp.detected_apo {
                                                 Some(apo) => {
-                                                    format!("{} · Bypass {} APO", hp.name, apo)
+                                                    format!(
+                                                        "{} · Phát hiện {} (Exclusive render)",
+                                                        hp.name, apo
+                                                    )
                                                 }
                                                 None => {
-                                                    format!("{} · Bypass Windows Mixer & APO", hp.name)
+                                                    format!("{} · Exclusive render", hp.name)
                                                 }
                                             },
                                             None => "Chưa phát hiện thiết bị tai nghe / DAC".to_string(),
@@ -1330,12 +1340,14 @@ impl eframe::App for PureAudioApp {
                                                 Self::draw_led_meter(ui, "R", pr, rr);
                                                 ui.add_space(4.0);
                                                 self.draw_signal_telemetry_strip(ui);
-                                                if xruns > 0 {
+                                                let (dropped_cap, silence_ins, drift_trim) =
+                                                    self.dsp_control.telemetry.health_snapshot();
+                                                if xruns > 0 || dropped_cap > 0 || silence_ins > 0 || drift_trim > 0 {
                                                     ui.label(
                                                         egui::RichText::new(format!(
-                                                            "Buffer underruns: {xruns}"
+                                                            "Underruns: {xruns} · Dropped cap: {dropped_cap} fr · Silence: {silence_ins} fr · Drift trim: {drift_trim} fr"
                                                         ))
-                                                        .size(11.0)
+                                                        .size(10.5)
                                                         .color(AMBER),
                                                     );
                                                 }
@@ -1606,7 +1618,7 @@ impl eframe::App for PureAudioApp {
                                                     if Self::draw_dsp_toggle_card(
                                                         &mut cols[1],
                                                         "True-Peak Limiter",
-                                                        "4x OS · Trần -0.3 dBTP",
+                                                        "8x OS · Trần -0.3 dBTP",
                                                         &mut self.config.dsp.limiter_enabled,
                                                     ) {
                                                         changed = true;
