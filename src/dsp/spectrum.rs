@@ -151,11 +151,9 @@ impl SpectrumAnalyzer {
             } else {
                 let (start, end) = self.bin_ranges[b];
                 let mag = if start <= end {
-                    let mut peak = 0.0_f64;
-                    for k in start..=end {
-                        peak = peak.max(self.mags[k]);
-                    }
-                    peak
+                    self.mags[start..=end]
+                        .iter()
+                        .fold(0.0_f64, |peak, &m| peak.max(m))
                 } else {
                     let kc = self.bin_centers[b];
                     let k0 = kc.floor() as usize;

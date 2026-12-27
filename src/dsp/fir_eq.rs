@@ -6,6 +6,7 @@ use std::sync::Arc;
 pub const FIR_TAPS: usize = 4096;
 pub const FIR_BLOCK_SIZE: usize = 2048;
 pub const FIR_FFT_SIZE: usize = 8192; // Next power of two >= FIR_TAPS + FIR_BLOCK_SIZE - 1 (4096 + 2048 - 1 = 6143)
+pub const FIR_DELAY_SAMPLES: usize = FIR_BLOCK_SIZE + FIR_TAPS / 2; // 4096 exact constant latency
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterType {
@@ -400,17 +401,19 @@ pub fn synthesize_linear_phase_fir(bands: &[EqBand], sample_rate: f64) -> Vec<f6
     let mut ir = vec![0.0; n];
 
     // Circular shift by half to center the impulse, then apply Hann window
-    for i in 0..n {
+    for (i, slot) in ir.iter_mut().enumerate() {
         let src_idx = (i + half) % n;
         let val = spectrum[src_idx].re * inv_n;
         let w = 0.5 * (1.0 - (2.0 * PI * (i as f64) / ((n - 1) as f64)).cos());
-        ir[i] = val * w;
+        *slot = val * w;
     }
 
     ir
 }
 
-/// Stereo Linear-Phase FIR Convolver using Overlap-Add FFT in `f64` with zero allocations in `process_block`.
+/// Stereo Linear-Phase FIR Convolver using Overlap-Add FFT in `f64` with zero allocations in `process_sample`.
+/// Keeps an exact constant latency of `FIR_DELAY_SAMPLES` even in identity (flat) mode so switching
+/// between flat and active EQ never causes phase cancellation or comb filtering.
 pub struct FirConvolver {
     fft_forward: Arc<dyn Fft<f64>>,
     fft_inverse: Arc<dyn Fft<f64>>,
@@ -425,6 +428,10 @@ pub struct FirConvolver {
     out_pos: usize,
     fft_scratch_l: Vec<Complex<f64>>,
     fft_scratch_r: Vec<Complex<f64>>,
+    fft_work_scratch: Vec<Complex<f64>>,
+    id_delay_l: Vec<f64>,
+    id_delay_r: Vec<f64>,
+    id_delay_pos: usize,
     is_bypass_identity: bool,
 }
 
@@ -433,6 +440,9 @@ impl FirConvolver {
         let mut planner = FftPlanner::<f64>::new();
         let fft_forward = planner.plan_fft_forward(FIR_FFT_SIZE);
         let fft_inverse = planner.plan_fft_inverse(FIR_FFT_SIZE);
+        let work_len = fft_forward
+            .get_inplace_scratch_len()
+            .max(fft_inverse.get_inplace_scratch_len());
 
         let mut convolver = Self {
             fft_forward,
@@ -448,6 +458,10 @@ impl FirConvolver {
             out_pos: 0,
             fft_scratch_l: vec![Complex::new(0.0, 0.0); FIR_FFT_SIZE],
             fft_scratch_r: vec![Complex::new(0.0, 0.0); FIR_FFT_SIZE],
+            fft_work_scratch: vec![Complex::new(0.0, 0.0); work_len],
+            id_delay_l: vec![0.0; FIR_DELAY_SAMPLES],
+            id_delay_r: vec![0.0; FIR_DELAY_SAMPLES],
+            id_delay_pos: 0,
             is_bypass_identity: true,
         };
         convolver.update_kernel(bands, sample_rate);
@@ -468,8 +482,20 @@ impl FirConvolver {
         for (i, &v) in ir.iter().enumerate() {
             self.kernel_freq[i] = Complex::new(v, 0.0);
         }
-        self.fft_forward.process(&mut self.kernel_freq);
+        self.fft_forward
+            .process_with_scratch(&mut self.kernel_freq, &mut self.fft_work_scratch);
         self.reset_state();
+    }
+
+    /// Pre-fills the identity delay ring from an external circular delay buffer of length
+    /// `FIR_DELAY_SAMPLES` so switching from active FIR -> identity is instantly phase-aligned.
+    pub fn prime_identity_delay(&mut self, ring_l: &[f64], ring_r: &[f64], pos: usize) {
+        let len = FIR_DELAY_SAMPLES;
+        if ring_l.len() == len && ring_r.len() == len {
+            self.id_delay_l.copy_from_slice(ring_l);
+            self.id_delay_r.copy_from_slice(ring_r);
+            self.id_delay_pos = pos % len;
+        }
     }
 
     pub fn reset_state(&mut self) {
@@ -479,6 +505,9 @@ impl FirConvolver {
         self.overlap_r.fill(0.0);
         self.out_ready_l.fill(0.0);
         self.out_ready_r.fill(0.0);
+        self.id_delay_l.fill(0.0);
+        self.id_delay_r.fill(0.0);
+        self.id_delay_pos = 0;
         self.in_pos = 0;
         self.out_pos = 0;
     }
@@ -486,7 +515,15 @@ impl FirConvolver {
     #[inline]
     pub fn process_sample(&mut self, l: f64, r: f64) -> (f64, f64) {
         if self.is_bypass_identity {
-            return (l, r);
+            let out_l = self.id_delay_l[self.id_delay_pos];
+            let out_r = self.id_delay_r[self.id_delay_pos];
+            self.id_delay_l[self.id_delay_pos] = l;
+            self.id_delay_r[self.id_delay_pos] = r;
+            self.id_delay_pos += 1;
+            if self.id_delay_pos == FIR_DELAY_SAMPLES {
+                self.id_delay_pos = 0;
+            }
+            return (out_l, out_r);
         }
 
         self.in_buf_l[self.in_pos] = l;
@@ -517,16 +554,20 @@ impl FirConvolver {
             self.fft_scratch_r[i] = Complex::new(0.0, 0.0);
         }
 
-        self.fft_forward.process(&mut self.fft_scratch_l);
-        self.fft_forward.process(&mut self.fft_scratch_r);
+        self.fft_forward
+            .process_with_scratch(&mut self.fft_scratch_l, &mut self.fft_work_scratch);
+        self.fft_forward
+            .process_with_scratch(&mut self.fft_scratch_r, &mut self.fft_work_scratch);
 
         for i in 0..FIR_FFT_SIZE {
             self.fft_scratch_l[i] *= self.kernel_freq[i];
             self.fft_scratch_r[i] *= self.kernel_freq[i];
         }
 
-        self.fft_inverse.process(&mut self.fft_scratch_l);
-        self.fft_inverse.process(&mut self.fft_scratch_r);
+        self.fft_inverse
+            .process_with_scratch(&mut self.fft_scratch_l, &mut self.fft_work_scratch);
+        self.fft_inverse
+            .process_with_scratch(&mut self.fft_scratch_r, &mut self.fft_work_scratch);
 
         let inv_n = 1.0 / (FIR_FFT_SIZE as f64);
         let overlap_len = FIR_TAPS - 1;

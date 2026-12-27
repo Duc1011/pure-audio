@@ -158,6 +158,15 @@ fn main() -> eframe::Result<()> {
         std::process::exit(code);
     }
 
+    let _instance_guard = match audio::devices::acquire_instance_lock() {
+        Ok(guard) => guard,
+        Err(audio::devices::InstanceLockError::AlreadyRunning) => return Ok(()),
+        Err(audio::devices::InstanceLockError::Io(msg)) => {
+            eprintln!("PureAudio instance lock error: {msg}");
+            std::process::exit(3);
+        }
+    };
+
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_inner_size([860.0, 620.0])

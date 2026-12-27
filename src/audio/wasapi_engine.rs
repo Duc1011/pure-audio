@@ -1,6 +1,9 @@
 use crate::audio::devices::{
-    create_device_enumerator, get_endpoint_volume, set_default_playback_device,
-    set_endpoint_volume, ComScope,
+    clear_recovery_state, create_device_enumerator, get_default_render_roles, get_endpoint_volume,
+    has_pending_recovery_state, recover_from_previous_crash, recover_state_with,
+    restore_volume_entry_with, save_recovery_state, set_default_playback_device,
+    set_default_playback_device_for_role, set_endpoint_mute, set_endpoint_volume_scalar, ComScope,
+    RecoveryState, SavedVolumeEntry, RECOVERY_SCHEMA_VERSION,
 };
 use crate::dsp::{DspPipeline, DspSettings, SampleQuantization, SharedDspControl};
 use ringbuf::traits::{Consumer, Observer, Producer, Split};
@@ -20,6 +23,7 @@ use windows::Win32::Media::Audio::{
     WAVE_FORMAT_PCM,
 };
 use windows::Win32::Media::KernelStreaming::KSDATAFORMAT_SUBTYPE_PCM;
+use windows::Win32::Media::Multimedia::KSDATAFORMAT_SUBTYPE_IEEE_FLOAT;
 use windows::Win32::System::Com::{CoTaskMemFree, CLSCTX_ALL};
 use windows::Win32::System::Threading::{
     AvRevertMmThreadCharacteristics, AvSetMmThreadCharacteristicsW, CreateEventW, SetEvent,
@@ -127,6 +131,14 @@ fn open_device_by_id(device_id: &str) -> Result<IMMDevice, String> {
     }
 }
 
+fn format_rate_khz(rate: u32) -> String {
+    if rate.is_multiple_of(1000) {
+        format!("{} kHz", rate / 1000)
+    } else {
+        format!("{:.1} kHz", rate as f32 / 1000.0)
+    }
+}
+
 /// Probes and initializes WASAPI Exclusive Mode on `device`, prioritizing 24-bit integer PCM
 /// and matching `preferred_rate` first, while properly handling `AUDCLNT_E_BUFFER_SIZE_NOT_ALIGNED`.
 pub fn init_exclusive_render(
@@ -135,7 +147,7 @@ pub fn init_exclusive_render(
     use_event_callback: bool,
 ) -> Result<(IAudioClient, NegotiatedFormat, Option<HANDLE>), String> {
     let mut candidate_rates = vec![preferred_rate];
-    for &r in &[96000u32, 48000, 44100] {
+    for &r in &[192000u32, 176400, 96000, 88200, 48000, 44100] {
         if !candidate_rates.contains(&r) {
             candidate_rates.push(r);
         }
@@ -377,17 +389,54 @@ pub fn play_exclusive_test_chime(device_id: &str) -> Result<NegotiatedFormat, St
 
 pub struct PureAudioEngine {
     stop_flag: Arc<AtomicBool>,
-    previous_default_id: Option<String>,
-    saved_volumes: Vec<(String, f32, bool)>,
+    cable_input_id: String,
+    previous_console_id: Option<String>,
+    previous_multimedia_id: Option<String>,
+    saved_volumes: Vec<SavedVolumeEntry>,
     capture_thread: Option<JoinHandle<()>>,
     render_thread: Option<JoinHandle<()>>,
+    recovery_active: bool,
     pub negotiated_format: NegotiatedFormat,
     pub capture_rate: u32,
+    pub capture_bits: u16,
+    pub hw_vol_verified: bool,
+    pub hw_vol_partial: bool,
 }
 
-fn restore_saved_volumes(saved: &[(String, f32, bool)]) {
-    for (id, vol, mute) in saved {
-        let _ = set_endpoint_volume(id, *vol, *mute);
+fn restore_saved_volumes(saved: &[SavedVolumeEntry]) -> Vec<SavedVolumeEntry> {
+    let mut failed = Vec::new();
+    for entry in saved {
+        let out = restore_volume_entry_with(
+            entry,
+            &get_endpoint_volume,
+            &mut set_endpoint_volume_scalar,
+            &mut set_endpoint_mute,
+        );
+        if let Some(rem) = out.remaining {
+            failed.push(rem);
+        }
+    }
+    failed
+}
+
+fn persist_or_clear_recovery(
+    cable_input_id: &str,
+    failed_console: Option<String>,
+    failed_multimedia: Option<String>,
+    failed_volumes: Vec<SavedVolumeEntry>,
+) {
+    if failed_console.is_some() || failed_multimedia.is_some() || !failed_volumes.is_empty() {
+        if let Err(e) = save_recovery_state(&RecoveryState {
+            schema_version: RECOVERY_SCHEMA_VERSION,
+            console_id: failed_console,
+            multimedia_id: failed_multimedia,
+            saved_volumes: failed_volumes,
+            cable_input_id: cable_input_id.to_string(),
+        }) {
+            eprintln!("PureAudio recovery save failed: {e}");
+        }
+    } else if let Err(e) = clear_recovery_state() {
+        eprintln!("PureAudio recovery cleanup error: {e}");
     }
 }
 
@@ -401,10 +450,20 @@ impl PureAudioEngine {
         cable_input_id: &str,
         cable_output_id: Option<&str>,
         target_headphone_id: &str,
-        previous_default_id: Option<String>,
+        _previous_default_id: Option<String>,
         dsp_control: Arc<SharedDspControl>,
     ) -> Result<Self, String> {
         let _com = ComScope::new()?;
+        if has_pending_recovery_state() {
+            let detail = recover_from_previous_crash();
+            if has_pending_recovery_state() {
+                return Err(match detail {
+                    Some(msg) => format!("Không thể bắt đầu phiên mới: {msg}"),
+                    None => "Còn trạng thái khôi phục từ phiên trước chưa hoàn tất; không thể bắt đầu phiên mới."
+                        .to_string(),
+                });
+            }
+        }
         dsp_control.telemetry.reset();
 
         // 1. Inspect capture format from VB-Cable (prefer CABLE Output capture; fallback loopback on CABLE Input)
@@ -414,7 +473,7 @@ impl PureAudioEngine {
             (cable_input_id.to_string(), true)
         };
 
-        let capture_rate = probe_shared_mix_rate(&capture_dev_id)?;
+        let (capture_rate, capture_bits) = probe_shared_mix_format(&capture_dev_id)?;
 
         // 2. Verify/pre-probe Exclusive Mode on target wired headphone before switching Windows default device!
         let probed_fmt = {
@@ -429,19 +488,110 @@ impl PureAudioEngine {
             fmt
         };
 
-        // 3. Maximize hardware & VB-Cable endpoint volumes to 100% before starting Exclusive render
-        // (saving previous levels for restore on error or stop)
+        // Capture separate eConsole & eMultimedia default roles for faithful restoration.
+        // Never silently ignore role query errors or substitute eConsole into eMultimedia.
+        let (raw_console, raw_multi) = get_default_render_roles();
+        let raw_console =
+            raw_console.map_err(|e| format!("Không đọc được thiết bị mặc định Windows: {e}"))?;
+        let raw_multi =
+            raw_multi.map_err(|e| format!("Không đọc được thiết bị mặc định Windows: {e}"))?;
+        let previous_console_id = raw_console.filter(|id| id != cable_input_id);
+        let previous_multimedia_id = raw_multi.filter(|id| id != cable_input_id);
+
+        // 3. Save endpoint volumes & persist recovery state BEFORE modifying any endpoint.
+        // Never forcefully unmute an endpoint that the user had muted!
         let mut saved_volumes = Vec::new();
         let mut vol_targets = vec![target_headphone_id, cable_input_id];
         if let Some(out_id) = cable_output_id {
             vol_targets.push(out_id);
         }
-        for ep_id in vol_targets {
+        for ep_id in &vol_targets {
             if let Ok((prev_vol, prev_mute)) = get_endpoint_volume(ep_id) {
-                saved_volumes.push((ep_id.to_string(), prev_vol, prev_mute));
-                let _ = set_endpoint_volume(ep_id, 1.0, false);
+                let applied_vol = if prev_mute { None } else { Some(1.0) };
+                saved_volumes.push(SavedVolumeEntry {
+                    endpoint_id: (*ep_id).to_string(),
+                    before_vol: prev_vol,
+                    before_mute: prev_mute,
+                    applied_vol,
+                    applied_mute: None,
+                });
             }
         }
+        save_recovery_state(&RecoveryState {
+            schema_version: RECOVERY_SCHEMA_VERSION,
+            console_id: previous_console_id.clone(),
+            multimedia_id: previous_multimedia_id.clone(),
+            saved_volumes: saved_volumes.clone(),
+            cable_input_id: cable_input_id.to_string(),
+        })?;
+
+        let mut target_hp_verified = false;
+        let mut all_targets_verified = !vol_targets.is_empty();
+        let mut any_endpoint_changed = false;
+        let mut state_dirty = false;
+
+        for ep_id in &vol_targets {
+            let Some(entry) = saved_volumes.iter_mut().find(|e| e.endpoint_id == *ep_id) else {
+                all_targets_verified = false;
+                continue;
+            };
+            if entry.before_mute {
+                // Respect user's muted state; do not blast audio unexpectedly
+                all_targets_verified = false;
+                continue;
+            }
+            if set_endpoint_volume_scalar(ep_id, 1.0).is_err() {
+                all_targets_verified = false;
+                match get_endpoint_volume(ep_id) {
+                    Ok((cur_vol, _)) if (cur_vol - entry.before_vol).abs() <= 0.005 => {
+                        entry.applied_vol = None;
+                        state_dirty = true;
+                    }
+                    Ok((cur_vol, _)) => {
+                        entry.applied_vol = Some(cur_vol);
+                        state_dirty = true;
+                    }
+                    Err(_) => {
+                        // Keep applied_vol = Some(1.0) so stop()/recovery still attempts restore.
+                    }
+                }
+                continue;
+            }
+            match get_endpoint_volume(ep_id) {
+                Ok((actual_vol, actual_mute)) => {
+                    entry.applied_vol = Some(actual_vol);
+                    state_dirty = true;
+                    if actual_vol >= 0.99 && !actual_mute {
+                        any_endpoint_changed = true;
+                        if *ep_id == target_headphone_id {
+                            target_hp_verified = true;
+                        }
+                    } else {
+                        all_targets_verified = false;
+                    }
+                }
+                Err(_) => {
+                    all_targets_verified = false;
+                }
+            }
+        }
+
+        if state_dirty {
+            if let Err(e) = save_recovery_state(&RecoveryState {
+                schema_version: RECOVERY_SCHEMA_VERSION,
+                console_id: previous_console_id.clone(),
+                multimedia_id: previous_multimedia_id.clone(),
+                saved_volumes: saved_volumes.clone(),
+                cable_input_id: cable_input_id.to_string(),
+            }) {
+                let failed_volumes = restore_saved_volumes(&saved_volumes);
+                persist_or_clear_recovery(cable_input_id, None, None, failed_volumes);
+                return Err(format!("Không cập nhật được trạng thái khôi phục: {e}"));
+            }
+        }
+
+        let hw_vol_verified = target_hp_verified && all_targets_verified;
+        let hw_vol_partial = !hw_vol_verified && any_endpoint_changed;
 
         // Ring buffer holds ~400ms of interleaved f32 stereo samples
         let rb_capacity = ((capture_rate.max(probed_fmt.sample_rate) as usize) * 2) / 2;
@@ -497,9 +647,12 @@ impl PureAudioEngine {
                     }
                 };
 
-                let initial_settings = dsp_ren.settings.lock().clone();
-                dsp_ren.dirty.store(false, Ordering::Release);
-                let mut dsp = DspPipeline::new(capture_rate, fmt.sample_rate, &initial_settings);
+                let (initial_settings, mut last_dsp_ver) = dsp_ren.snapshot_blocking();
+                let mut dsp = DspPipeline::new_fixed_latency(
+                    capture_rate,
+                    fmt.sample_rate,
+                    &initial_settings,
+                );
 
                 // Pre-fill silence & start Exclusive device
                 unsafe {
@@ -543,8 +696,7 @@ impl PureAudioEngine {
                         break;
                     }
 
-                    if dsp_ren.dirty.swap(false, Ordering::AcqRel) {
-                        let cfg = dsp_ren.settings.lock().clone();
+                    if let Some(cfg) = dsp_ren.snapshot_if_changed(&mut last_dsp_ver) {
                         dsp.apply_settings(&cfg, false);
                     }
 
@@ -558,12 +710,15 @@ impl PureAudioEngine {
                         if occupied > high_water_samples {
                             let discard = (occupied - target_samples) & !1;
                             if discard > 0 {
-                                let _ = cons.skip(discard);
+                                let skipped = cons.skip(discard);
+                                dsp_ren
+                                    .telemetry
+                                    .add_drift_trim_frames((skipped / 2) as u32);
                             }
                         }
 
                         let mut guard_iters = 0;
-                        while out_q_l.len() < block_frames && guard_iters < 6 {
+                        while out_q_l.len() < block_frames && guard_iters < 16 {
                             guard_iters += 1;
                             let deficit_out = block_frames - out_q_l.len();
                             let need_in_frames =
@@ -602,8 +757,11 @@ impl PureAudioEngine {
                             out_q_l.drain(..block_frames);
                             out_q_r.drain(..block_frames);
                         } else {
-                            if primed && !out_q_l.is_empty() {
+                            if primed {
                                 dsp_ren.telemetry.inc_xrun();
+                                dsp_ren
+                                    .telemetry
+                                    .add_inserted_silence_frames(block_frames as u32);
                             }
                             // Write silence cleanly while waiting for ringbuf to refill
                             dst_bytes.fill(0);
@@ -623,7 +781,8 @@ impl PureAudioEngine {
         let render_thread = match render_spawn {
             Ok(h) => h,
             Err(e) => {
-                restore_saved_volumes(&saved_volumes);
+                let failed_volumes = restore_saved_volumes(&saved_volumes);
+                persist_or_clear_recovery(cable_input_id, None, None, failed_volumes);
                 return Err(format!("Failed to spawn render thread: {e}"));
             }
         };
@@ -633,13 +792,15 @@ impl PureAudioEngine {
             Ok(Err(e)) => {
                 stop_flag.store(true, Ordering::Release);
                 let _ = render_thread.join();
-                restore_saved_volumes(&saved_volumes);
+                let failed_volumes = restore_saved_volumes(&saved_volumes);
+                persist_or_clear_recovery(cable_input_id, None, None, failed_volumes);
                 return Err(e);
             }
             Err(_) => {
                 stop_flag.store(true, Ordering::Release);
                 let _ = render_thread.join();
-                restore_saved_volumes(&saved_volumes);
+                let failed_volumes = restore_saved_volumes(&saved_volumes);
+                persist_or_clear_recovery(cable_input_id, None, None, failed_volumes);
                 return Err("Timeout starting WASAPI Exclusive render thread".into());
             }
         };
@@ -647,6 +808,7 @@ impl PureAudioEngine {
         // 5. Spawn Capture Thread (VB-Cable Shared Capture)
         let stop_cap = Arc::clone(&stop_flag);
         let cap_id = capture_dev_id;
+        let dsp_cap = Arc::clone(&dsp_control);
         let capture_spawn = thread::Builder::new()
             .name("pureaudio-capture".into())
             .spawn(move || {
@@ -658,9 +820,14 @@ impl PureAudioEngine {
                     }
                 };
                 let _mmcss = elevate_pro_audio();
-                if let Err(e) =
-                    run_capture_loop(&cap_id, use_loopback, &stop_cap, &mut prod, &cap_ready_tx)
-                {
+                if let Err(e) = run_capture_loop(
+                    &cap_id,
+                    use_loopback,
+                    &stop_cap,
+                    &mut prod,
+                    &dsp_cap,
+                    &cap_ready_tx,
+                ) {
                     let _ = cap_ready_tx.send(Err(e));
                 }
             });
@@ -670,7 +837,8 @@ impl PureAudioEngine {
             Err(e) => {
                 stop_flag.store(true, Ordering::Release);
                 let _ = render_thread.join();
-                restore_saved_volumes(&saved_volumes);
+                let failed_volumes = restore_saved_volumes(&saved_volumes);
+                persist_or_clear_recovery(cable_input_id, None, None, failed_volumes);
                 return Err(format!("Failed to spawn capture thread: {e}"));
             }
         };
@@ -681,14 +849,16 @@ impl PureAudioEngine {
                 stop_flag.store(true, Ordering::Release);
                 let _ = capture_thread.join();
                 let _ = render_thread.join();
-                restore_saved_volumes(&saved_volumes);
+                let failed_volumes = restore_saved_volumes(&saved_volumes);
+                persist_or_clear_recovery(cable_input_id, None, None, failed_volumes);
                 return Err(e);
             }
             Err(_) => {
                 stop_flag.store(true, Ordering::Release);
                 let _ = capture_thread.join();
                 let _ = render_thread.join();
-                restore_saved_volumes(&saved_volumes);
+                let failed_volumes = restore_saved_volumes(&saved_volumes);
+                persist_or_clear_recovery(cable_input_id, None, None, failed_volumes);
                 return Err("Timeout starting VB-Cable capture thread".into());
             }
         }
@@ -698,25 +868,62 @@ impl PureAudioEngine {
             stop_flag.store(true, Ordering::Release);
             let _ = capture_thread.join();
             let _ = render_thread.join();
-            restore_saved_volumes(&saved_volumes);
-            if let Some(ref prev) = previous_default_id {
-                let _ = set_default_playback_device(prev);
+            let rollback_state = RecoveryState {
+                schema_version: RECOVERY_SCHEMA_VERSION,
+                console_id: previous_console_id,
+                multimedia_id: previous_multimedia_id,
+                saved_volumes,
+                cable_input_id: cable_input_id.to_string(),
+            };
+            let outcome = recover_state_with(
+                &rollback_state,
+                get_default_render_roles,
+                set_default_playback_device_for_role,
+                get_endpoint_volume,
+                set_endpoint_volume_scalar,
+                set_endpoint_mute,
+            );
+            if let Some(rem) = outcome.remaining {
+                if let Err(save_err) = save_recovery_state(&rem) {
+                    eprintln!("PureAudio recovery save failed on rollback: {save_err}");
+                }
+            } else if let Err(clr_err) = clear_recovery_state() {
+                eprintln!("PureAudio recovery cleanup error on rollback: {clr_err}");
             }
             return Err(format!("Không thể chuyển loa mặc định sang VB-Cable: {e}"));
         }
 
         Ok(Self {
             stop_flag,
-            previous_default_id,
+            cable_input_id: cable_input_id.to_string(),
+            previous_console_id,
+            previous_multimedia_id,
             saved_volumes,
             capture_thread: Some(capture_thread),
             render_thread: Some(render_thread),
+            recovery_active: true,
             negotiated_format,
             capture_rate,
+            capture_bits,
+            hw_vol_verified,
+            hw_vol_partial,
         })
     }
 
-    pub fn stop(&mut self) {
+    pub fn is_resampling(&self) -> bool {
+        self.capture_rate != self.negotiated_format.sample_rate
+    }
+
+    pub fn signal_chain_summary(&self) -> String {
+        let in_khz = format_rate_khz(self.capture_rate);
+        let out_khz = format_rate_khz(self.negotiated_format.sample_rate);
+        format!(
+            "Capture {in_khz}/{}-bit -> DSP {out_khz} (f64) -> Out {}-bit/{out_khz} Exclusive",
+            self.capture_bits, self.negotiated_format.valid_bits
+        )
+    }
+
+    pub fn stop(&mut self) -> Option<String> {
         self.stop_flag.store(true, Ordering::Release);
 
         if let Some(h) = self.capture_thread.take() {
@@ -725,21 +932,62 @@ impl PureAudioEngine {
         if let Some(h) = self.render_thread.take() {
             let _ = h.join();
         }
-        restore_saved_volumes(&self.saved_volumes);
-        self.saved_volumes.clear();
-        if let Some(ref prev_id) = self.previous_default_id {
-            let _ = set_default_playback_device(prev_id);
+
+        let has_pending = self.recovery_active
+            || !self.saved_volumes.is_empty()
+            || self.previous_console_id.is_some()
+            || self.previous_multimedia_id.is_some();
+        if !has_pending {
+            return None;
+        }
+
+        let state = RecoveryState {
+            schema_version: RECOVERY_SCHEMA_VERSION,
+            console_id: self.previous_console_id.take(),
+            multimedia_id: self.previous_multimedia_id.take(),
+            saved_volumes: std::mem::take(&mut self.saved_volumes),
+            cable_input_id: self.cable_input_id.clone(),
+        };
+        let outcome = recover_state_with(
+            &state,
+            get_default_render_roles,
+            set_default_playback_device_for_role,
+            get_endpoint_volume,
+            set_endpoint_volume_scalar,
+            set_endpoint_mute,
+        );
+        self.recovery_active = false;
+
+        if let Some(rem) = outcome.remaining {
+            if let Err(e) = save_recovery_state(&rem) {
+                eprintln!("PureAudio recovery save failed on stop: {e}");
+                Some(format!(
+                    "Đã dừng âm thanh, nhưng chưa khôi phục hết và không lưu được trạng thái khôi phục ({e})."
+                ))
+            } else {
+                Some(
+                    "Đã dừng âm thanh, nhưng chưa khôi phục hết thiết bị/âm lượng; sẽ thử lại ở lần mở sau."
+                        .to_string(),
+                )
+            }
+        } else if let Err(e) = clear_recovery_state() {
+            eprintln!("PureAudio recovery cleanup error on stop: {e}");
+            Some(format!(
+                "Đã dừng âm thanh & khôi phục thiết bị, nhưng chưa xóa được tệp khôi phục ({e})."
+            ))
+        } else {
+            None
         }
     }
 }
 
 impl Drop for PureAudioEngine {
     fn drop(&mut self) {
-        self.stop();
+        let _ = self.stop();
     }
 }
 
-fn probe_shared_mix_rate(device_id: &str) -> Result<u32, String> {
+fn probe_shared_mix_format(device_id: &str) -> Result<(u32, u16), String> {
     unsafe {
         let dev = open_device_by_id(device_id)?;
         let client: IAudioClient = dev
@@ -749,8 +997,9 @@ fn probe_shared_mix_rate(device_id: &str) -> Result<u32, String> {
             .GetMixFormat()
             .map_err(|e| format!("GetMixFormat failed: {e}"))?;
         let rate = (*mix_ptr).nSamplesPerSec;
+        let bits = (*mix_ptr).wBitsPerSample;
         CoTaskMemFree(Some(mix_ptr as *const std::ffi::c_void));
-        Ok(rate)
+        Ok((rate, bits))
     }
 }
 
@@ -759,6 +1008,7 @@ fn run_capture_loop(
     use_loopback: bool,
     stop_flag: &AtomicBool,
     prod: &mut ringbuf::HeapProd<f32>,
+    dsp_ctrl: &SharedDspControl,
     ready_tx: &std::sync::mpsc::Sender<Result<(), String>>,
 ) -> Result<(), String> {
     unsafe {
@@ -773,6 +1023,20 @@ fn run_capture_loop(
         let channels = (*mix_ptr).nChannels as usize;
         let bits = (*mix_ptr).wBitsPerSample;
         let format_tag = (*mix_ptr).wFormatTag;
+        let (is_float, is_pcm_int) = if format_tag == 3 {
+            (true, false)
+        } else if format_tag == (WAVE_FORMAT_PCM as u16) {
+            (false, true)
+        } else if format_tag == WAVE_FORMAT_EXTENSIBLE_TAG && (*mix_ptr).cbSize >= 22 {
+            let ext_ptr = mix_ptr as *const WAVEFORMATEXTENSIBLE;
+            let subformat = std::ptr::addr_of!((*ext_ptr).SubFormat).read_unaligned();
+            (
+                subformat == KSDATAFORMAT_SUBTYPE_IEEE_FLOAT,
+                subformat == KSDATAFORMAT_SUBTYPE_PCM,
+            )
+        } else {
+            (false, false)
+        };
 
         let flags = if use_loopback {
             AUDCLNT_STREAMFLAGS_LOOPBACK
@@ -812,7 +1076,6 @@ fn run_capture_loop(
         let _ = ready_tx.send(Ok(()));
 
         let mut temp_stereo: Vec<f32> = Vec::with_capacity(8192);
-        let is_float = format_tag == 3 || format_tag == WAVE_FORMAT_EXTENSIBLE_TAG;
 
         while !stop_flag.load(Ordering::Acquire) {
             if let Some(ev) = ev_opt {
@@ -842,33 +1105,110 @@ fn run_capture_loop(
 
                 temp_stereo.clear();
                 let nf = num_frames as usize;
+                let downmix_scale = if channels > 2 {
+                    1.0_f32 / ((channels as f32) * 0.5).sqrt()
+                } else {
+                    1.0_f32
+                };
                 if (pkt_flags & (AUDCLNT_BUFFERFLAGS_SILENT.0 as u32)) != 0 || data_ptr.is_null() {
                     temp_stereo.resize(nf * 2, 0.0);
                 } else if bits == 32 && is_float {
                     let samples = std::slice::from_raw_parts(data_ptr as *const f32, nf * channels);
                     for f in 0..nf {
-                        let l = samples[f * channels];
-                        let r = if channels >= 2 { samples[f * channels + 1] } else { l };
-                        temp_stereo.push(l);
-                        temp_stereo.push(r);
+                        let base = f * channels;
+                        let mut l = samples[base];
+                        let mut r = if channels >= 2 { samples[base + 1] } else { l };
+                        for ch in 2..channels {
+                            let v = samples[base + ch];
+                            if ch % 2 == 0 {
+                                l += v;
+                            } else {
+                                r += v;
+                            }
+                        }
+                        temp_stereo.push(l * downmix_scale);
+                        temp_stereo.push(r * downmix_scale);
                     }
-                } else if bits == 16 {
-                    let samples = std::slice::from_raw_parts(data_ptr as *const i16, nf * channels);
+                } else if bits == 32 && is_pcm_int {
+                    let samples = std::slice::from_raw_parts(data_ptr as *const i32, nf * channels);
                     for f in 0..nf {
-                        let l = (samples[f * channels] as f32) / 32768.0;
-                        let r = if channels >= 2 {
-                            (samples[f * channels + 1] as f32) / 32768.0
+                        let base = f * channels;
+                        let mut l = (samples[base] as f32) / 2_147_483_648.0;
+                        let mut r = if channels >= 2 {
+                            (samples[base + 1] as f32) / 2_147_483_648.0
                         } else {
                             l
                         };
-                        temp_stereo.push(l);
-                        temp_stereo.push(r);
+                        for ch in 2..channels {
+                            let v = (samples[base + ch] as f32) / 2_147_483_648.0;
+                            if ch % 2 == 0 {
+                                l += v;
+                            } else {
+                                r += v;
+                            }
+                        }
+                        temp_stereo.push(l * downmix_scale);
+                        temp_stereo.push(r * downmix_scale);
+                    }
+                } else if bits == 24 && is_pcm_int {
+                    let bytes = std::slice::from_raw_parts(data_ptr, nf * channels * 3);
+                    let decode_24 = |idx: usize| -> f32 {
+                        let b0 = bytes[idx] as u32;
+                        let b1 = bytes[idx + 1] as u32;
+                        let b2 = bytes[idx + 2] as u32;
+                        let raw = ((b2 << 24) | (b1 << 16) | (b0 << 8)) as i32 >> 8;
+                        (raw as f32) / 8_388_608.0
+                    };
+                    for f in 0..nf {
+                        let base = f * channels * 3;
+                        let mut l = decode_24(base);
+                        let mut r = if channels >= 2 {
+                            decode_24(base + 3)
+                        } else {
+                            l
+                        };
+                        for ch in 2..channels {
+                            let v = decode_24(base + ch * 3);
+                            if ch % 2 == 0 {
+                                l += v;
+                            } else {
+                                r += v;
+                            }
+                        }
+                        temp_stereo.push(l * downmix_scale);
+                        temp_stereo.push(r * downmix_scale);
+                    }
+                } else if bits == 16 && is_pcm_int {
+                    let samples = std::slice::from_raw_parts(data_ptr as *const i16, nf * channels);
+                    for f in 0..nf {
+                        let base = f * channels;
+                        let mut l = (samples[base] as f32) / 32_768.0;
+                        let mut r = if channels >= 2 {
+                            (samples[base + 1] as f32) / 32_768.0
+                        } else {
+                            l
+                        };
+                        for ch in 2..channels {
+                            let v = (samples[base + ch] as f32) / 32_768.0;
+                            if ch % 2 == 0 {
+                                l += v;
+                            } else {
+                                r += v;
+                            }
+                        }
+                        temp_stereo.push(l * downmix_scale);
+                        temp_stereo.push(r * downmix_scale);
                     }
                 } else {
+                    dsp_ctrl.telemetry.add_dropped_capture_frames(nf as u32);
                     temp_stereo.resize(nf * 2, 0.0);
                 }
 
-                let _ = prod.push_slice(&temp_stereo);
+                let pushed = prod.push_slice(&temp_stereo);
+                if pushed < temp_stereo.len() {
+                    let dropped = (temp_stereo.len() - pushed) / 2;
+                    dsp_ctrl.telemetry.add_dropped_capture_frames(dropped as u32);
+                }
                 let _ = cap_client.ReleaseBuffer(num_frames);
             }
         }

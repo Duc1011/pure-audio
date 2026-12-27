@@ -1,4 +1,6 @@
+use serde::{Deserialize, Serialize};
 use std::ffi::c_void;
+use std::path::PathBuf;
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PCWSTR, PROPVARIANT, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
 use windows::Win32::Foundation::{BOOL, RPC_E_CHANGED_MODE};
@@ -314,7 +316,623 @@ struct PolicyConfigRaw {
     vtbl: *const PolicyConfigVtbl,
 }
 
-pub fn set_default_playback_device(device_id: &str) -> Result<(), String> {
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct SavedVolumeEntry {
+    pub endpoint_id: String,
+    pub before_vol: f32,
+    pub before_mute: bool,
+    pub applied_vol: Option<f32>,
+    pub applied_mute: Option<bool>,
+}
+
+#[derive(Deserialize)]
+#[serde(untagged)]
+enum SavedVolumeEntryWire {
+    V2 {
+        endpoint_id: String,
+        before_vol: f32,
+        before_mute: bool,
+        applied_vol: Option<f32>,
+        applied_mute: Option<bool>,
+    },
+    LegacyTuple(String, f32, bool),
+}
+
+impl<'de> Deserialize<'de> for SavedVolumeEntry {
+    fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
+    where
+        D: serde::Deserializer<'de>,
+    {
+        match SavedVolumeEntryWire::deserialize(deserializer)? {
+            SavedVolumeEntryWire::V2 {
+                endpoint_id,
+                before_vol,
+                before_mute,
+                applied_vol,
+                applied_mute,
+            } => Ok(Self {
+                endpoint_id,
+                before_vol,
+                before_mute,
+                applied_vol,
+                applied_mute,
+            }),
+            SavedVolumeEntryWire::LegacyTuple(endpoint_id, before_vol, before_mute) => Ok(Self {
+                endpoint_id,
+                before_vol,
+                before_mute,
+                applied_vol: if !before_mute { Some(1.0) } else { None },
+                applied_mute: None,
+            }),
+        }
+    }
+}
+
+pub const RECOVERY_SCHEMA_VERSION: u32 = 2;
+
+fn default_schema_version() -> u32 {
+    RECOVERY_SCHEMA_VERSION
+}
+
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct RecoveryState {
+    #[serde(default = "default_schema_version")]
+    pub schema_version: u32,
+    pub console_id: Option<String>,
+    pub multimedia_id: Option<String>,
+    pub saved_volumes: Vec<SavedVolumeEntry>,
+    pub cable_input_id: String,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct VolumeRestoreOutcome {
+    pub restored: bool,
+    pub remaining: Option<SavedVolumeEntry>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum InstanceLockError {
+    AlreadyRunning,
+    Io(String),
+}
+
+pub struct SingleInstanceGuard {
+    _file: std::fs::File,
+}
+
+fn instance_lock_path() -> Option<PathBuf> {
+    std::env::var("APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|d| PathBuf::from(d).join("PureAudio").join("instance.lock"))
+}
+
+pub fn acquire_instance_lock_at(
+    path: &std::path::Path,
+) -> Result<SingleInstanceGuard, InstanceLockError> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent).map_err(|e| {
+            InstanceLockError::Io(format!(
+                "Failed to create lock dir {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    let mut opts = std::fs::OpenOptions::new();
+    opts.read(true).write(true).create(true).truncate(false);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.share_mode(0);
+    }
+    let file = opts.open(path).map_err(|e| {
+        if matches!(e.raw_os_error(), Some(32) | Some(33)) {
+            InstanceLockError::AlreadyRunning
+        } else {
+            InstanceLockError::Io(format!(
+                "Failed to open lock file {}: {e}",
+                path.display()
+            ))
+        }
+    })?;
+    Ok(SingleInstanceGuard { _file: file })
+}
+
+pub fn acquire_instance_lock() -> Result<SingleInstanceGuard, InstanceLockError> {
+    let path = instance_lock_path().ok_or_else(|| {
+        InstanceLockError::Io("APPDATA is unavailable; cannot acquire instance lock".to_string())
+    })?;
+    acquire_instance_lock_at(&path)
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct RecoveryOutcome {
+    pub restored_roles: bool,
+    pub restored_volumes: usize,
+    pub remaining: Option<RecoveryState>,
+}
+
+fn recovery_state_path() -> Option<PathBuf> {
+    std::env::var("APPDATA")
+        .ok()
+        .filter(|s| !s.trim().is_empty())
+        .map(|d| PathBuf::from(d).join("PureAudio").join("recovery_state.json"))
+}
+
+fn recovery_tmp_path(path: &std::path::Path) -> PathBuf {
+    let mut tmp = path.as_os_str().to_os_string();
+    tmp.push(".tmp");
+    PathBuf::from(tmp)
+}
+
+#[cfg(windows)]
+fn atomic_replace_file(tmp: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    use std::os::windows::ffi::OsStrExt;
+    const MOVEFILE_REPLACE_EXISTING: u32 = 0x1;
+    const MOVEFILE_WRITE_THROUGH: u32 = 0x8;
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn MoveFileExW(
+            lp_existing_file_name: *const u16,
+            lp_new_file_name: *const u16,
+            dw_flags: u32,
+        ) -> i32;
+    }
+
+    let tmp_w: Vec<u16> = tmp
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let dst_w: Vec<u16> = dst
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let ok = unsafe {
+        MoveFileExW(
+            tmp_w.as_ptr(),
+            dst_w.as_ptr(),
+            MOVEFILE_REPLACE_EXISTING | MOVEFILE_WRITE_THROUGH,
+        )
+    };
+    if ok == 0 {
+        Err(format!(
+            "Failed to replace {} with {}: {}",
+            dst.display(),
+            tmp.display(),
+            std::io::Error::last_os_error()
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+#[cfg(not(windows))]
+fn atomic_replace_file(tmp: &std::path::Path, dst: &std::path::Path) -> Result<(), String> {
+    std::fs::rename(tmp, dst).map_err(|e| {
+        format!(
+            "Failed to replace {} with {}: {e}",
+            dst.display(),
+            tmp.display()
+        )
+    })
+}
+
+fn save_recovery_state_to(path: &std::path::Path, state: &RecoveryState) -> Result<(), String> {
+    use std::io::Write;
+
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)
+            .map_err(|e| format!("Failed to create recovery dir {}: {e}", parent.display()))?;
+    }
+    let json = serde_json::to_string_pretty(state)
+        .map_err(|e| format!("Failed to serialize recovery state: {e}"))?;
+    let tmp_path = recovery_tmp_path(path);
+
+    let write_res = (|| -> Result<(), String> {
+        let mut file = std::fs::File::create(&tmp_path)
+            .map_err(|e| format!("Failed to create {}: {e}", tmp_path.display()))?;
+        file.write_all(json.as_bytes())
+            .map_err(|e| format!("Failed to write {}: {e}", tmp_path.display()))?;
+        file.flush()
+            .map_err(|e| format!("Failed to flush {}: {e}", tmp_path.display()))?;
+        file.sync_all()
+            .map_err(|e| format!("Failed to sync {}: {e}", tmp_path.display()))?;
+        Ok(())
+    })();
+
+    if let Err(e) = write_res {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+
+    if let Err(e) = atomic_replace_file(&tmp_path, path) {
+        let _ = std::fs::remove_file(&tmp_path);
+        return Err(e);
+    }
+    Ok(())
+}
+
+pub fn save_recovery_state(state: &RecoveryState) -> Result<(), String> {
+    let path = recovery_state_path()
+        .ok_or_else(|| "APPDATA is unavailable; cannot persist recovery state".to_string())?;
+    save_recovery_state_to(&path, state)
+}
+
+pub fn has_pending_recovery_state() -> bool {
+    recovery_state_path().is_some_and(|path| path.exists())
+}
+
+pub fn clear_recovery_state() -> Result<(), String> {
+    let Some(path) = recovery_state_path() else {
+        return Ok(());
+    };
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(format!(
+            "Không thể xóa tệp khôi phục {} ({e})",
+            path.display()
+        )),
+    }
+}
+
+/// Restores only the fields (`vol` and/or `mute`) that PureAudio actually applied and that
+/// still match what was applied, preserving any concurrent user change.
+/// Uses independent scalar and mute setters so a partial failure retains ONLY the failed field.
+pub fn restore_volume_entry_with<FV, FSS, FSM>(
+    entry: &SavedVolumeEntry,
+    get_vol: &FV,
+    set_scalar: &mut FSS,
+    set_mute: &mut FSM,
+) -> VolumeRestoreOutcome
+where
+    FV: Fn(&str) -> Result<(f32, bool), String>,
+    FSS: FnMut(&str, f32) -> Result<(), String>,
+    FSM: FnMut(&str, bool) -> Result<(), String>,
+{
+    if entry.applied_vol.is_none() && entry.applied_mute.is_none() {
+        return VolumeRestoreOutcome {
+            restored: false,
+            remaining: None,
+        };
+    }
+    let Ok((cur_vol, cur_mute)) = get_vol(&entry.endpoint_id) else {
+        return VolumeRestoreOutcome {
+            restored: false,
+            remaining: Some(entry.clone()),
+        };
+    };
+
+    let restore_vol = entry
+        .applied_vol
+        .is_some_and(|av| (cur_vol - av).abs() <= 0.005);
+    let restore_mute = entry.applied_mute.is_some_and(|am| cur_mute == am);
+
+    let mut restored = false;
+    let mut rem_vol = None;
+    let mut rem_mute = None;
+
+    if restore_vol {
+        if set_scalar(&entry.endpoint_id, entry.before_vol).is_ok() {
+            restored = true;
+        } else {
+            rem_vol = entry.applied_vol;
+        }
+    }
+    if restore_mute {
+        if set_mute(&entry.endpoint_id, entry.before_mute).is_ok() {
+            restored = true;
+        } else {
+            rem_mute = entry.applied_mute;
+        }
+    }
+
+    let remaining = if rem_vol.is_some() || rem_mute.is_some() {
+        Some(SavedVolumeEntry {
+            endpoint_id: entry.endpoint_id.clone(),
+            before_vol: entry.before_vol,
+            before_mute: entry.before_mute,
+            applied_vol: rem_vol,
+            applied_mute: rem_mute,
+        })
+    } else {
+        None
+    };
+
+    VolumeRestoreOutcome {
+        restored,
+        remaining,
+    }
+}
+
+/// Core recovery logic parameterized over audio getters/setters so it can be unit tested
+/// without mutating real Windows audio endpoints.
+pub fn recover_state_with<FR, FS, FV, FSS, FSM>(
+    state: &RecoveryState,
+    get_roles: FR,
+    mut set_role: FS,
+    get_volume: FV,
+    mut set_scalar: FSS,
+    mut set_mute: FSM,
+) -> RecoveryOutcome
+where
+    FR: FnOnce() -> (Result<Option<String>, String>, Result<Option<String>, String>),
+    FS: FnMut(&str, ERole) -> Result<(), String>,
+    FV: Fn(&str) -> Result<(f32, bool), String>,
+    FSS: FnMut(&str, f32) -> Result<(), String>,
+    FSM: FnMut(&str, bool) -> Result<(), String>,
+{
+    let (cur_console, cur_multi) = get_roles();
+    let mut restored_roles = false;
+    let mut remaining_console: Option<String> = None;
+    let mut remaining_multimedia: Option<String> = None;
+
+    if let Some(ref prev) = state.console_id {
+        match cur_console.as_ref() {
+            Ok(Some(cur)) if cur == state.cable_input_id.as_str() => {
+                if set_role(prev, eConsole).is_ok() {
+                    restored_roles = true;
+                } else {
+                    remaining_console = Some(prev.clone());
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                // Device missing/disconnected or query failed — retain for retry.
+                remaining_console = Some(prev.clone());
+            }
+        }
+    }
+    if let Some(ref prev) = state.multimedia_id {
+        match cur_multi.as_ref() {
+            Ok(Some(cur)) if cur == state.cable_input_id.as_str() => {
+                if set_role(prev, eMultimedia).is_ok() {
+                    restored_roles = true;
+                } else {
+                    remaining_multimedia = Some(prev.clone());
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                remaining_multimedia = Some(prev.clone());
+            }
+        }
+    }
+
+    let mut restored_volumes = 0usize;
+    let mut remaining_volumes: Vec<SavedVolumeEntry> = Vec::new();
+
+    for entry in &state.saved_volumes {
+        let vol_out = restore_volume_entry_with(entry, &get_volume, &mut set_scalar, &mut set_mute);
+        if vol_out.restored {
+            restored_volumes += 1;
+        }
+        if let Some(rem) = vol_out.remaining {
+            remaining_volumes.push(rem);
+        }
+    }
+
+    let remaining = if remaining_console.is_some()
+        || remaining_multimedia.is_some()
+        || !remaining_volumes.is_empty()
+    {
+        Some(RecoveryState {
+            schema_version: RECOVERY_SCHEMA_VERSION,
+            console_id: remaining_console,
+            multimedia_id: remaining_multimedia,
+            saved_volumes: remaining_volumes,
+            cable_input_id: state.cable_input_id.clone(),
+        })
+    } else {
+        None
+    };
+
+    RecoveryOutcome {
+        restored_roles,
+        restored_volumes,
+        remaining,
+    }
+}
+
+fn recover_from_path_with<FR, FS, FV, FSS, FSM>(
+    path: &std::path::Path,
+    get_roles: FR,
+    set_role: FS,
+    get_volume: FV,
+    set_scalar: FSS,
+    set_mute: FSM,
+) -> Option<String>
+where
+    FR: FnOnce() -> (Result<Option<String>, String>, Result<Option<String>, String>),
+    FS: FnMut(&str, ERole) -> Result<(), String>,
+    FV: Fn(&str) -> Result<(f32, bool), String>,
+    FSS: FnMut(&str, f32) -> Result<(), String>,
+    FSM: FnMut(&str, bool) -> Result<(), String>,
+{
+    if !path.exists() {
+        return None;
+    }
+    let raw_bytes = match std::fs::read(path) {
+        Ok(b) => b,
+        Err(e) => {
+            return Some(format!(
+                "Cảnh báo: không đọc được tệp khôi phục {} ({e}).",
+                path.display()
+            ));
+        }
+    };
+
+    let parse_res: Result<RecoveryState, String> = match std::str::from_utf8(&raw_bytes) {
+        Ok(text) => serde_json::from_str::<RecoveryState>(text).map_err(|e| e.to_string()),
+        Err(e) => Err(e.to_string()),
+    };
+
+    let state: RecoveryState = match parse_res {
+        Ok(s) => s,
+        Err(err_msg) => {
+            return Some(match write_unique_corrupt_backup(path, &raw_bytes) {
+                Ok(bak_path) => format!(
+                    "Cảnh báo: tệp khôi phục {} bị hỏng ({err_msg}); đã sao lưu tới {}. Hãy kiểm tra âm lượng/thiết bị rồi xóa tệp gốc trước khi bật lại.",
+                    path.display(),
+                    bak_path.display()
+                ),
+                Err(bak_err) => format!(
+                    "Cảnh báo: tệp khôi phục {} bị hỏng ({err_msg}); KHÔNG THỂ sao lưu ({bak_err}).",
+                    path.display()
+                ),
+            });
+        }
+    };
+
+    let outcome = recover_state_with(&state, get_roles, set_role, get_volume, set_scalar, set_mute);
+
+    let (persist_err, cleanup_err) = if let Some(ref rem) = outcome.remaining {
+        (save_recovery_state_to(path, rem).err(), None)
+    } else {
+        let rm_err = match std::fs::remove_file(path) {
+            Ok(()) => None,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            Err(e) => Some(format!("{} ({e})", path.display())),
+        };
+        (None, rm_err)
+    };
+
+    let restored_any = outcome.restored_roles || outcome.restored_volumes > 0;
+    match (
+        restored_any,
+        outcome.remaining.is_some(),
+        persist_err,
+        cleanup_err,
+    ) {
+        (_, _, Some(err), _) => Some(format!(
+            "Cảnh báo: không lưu được trạng thái khôi phục còn lại ({err})."
+        )),
+        (true, _, None, Some(err)) => Some(format!(
+            "Đã khôi phục thiết bị & âm lượng từ phiên trước, nhưng chưa xóa được tệp khôi phục {err}. Hãy thử lại khi tệp hết bị khóa."
+        )),
+        (false, _, None, Some(err)) => Some(format!(
+            "Không còn mục cần khôi phục, nhưng chưa xóa được tệp khôi phục {err}. Hãy thử lại khi tệp hết bị khóa."
+        )),
+        (true, true, None, None) => Some(
+            "Đã khôi phục một phần thiết bị/âm lượng từ phiên trước; sẽ thử lại phần còn lại ở lần mở sau."
+                .to_string(),
+        ),
+        (true, false, None, None) => Some(
+            "Đã tự động khôi phục thiết bị & âm lượng từ phiên trước bị thoát đột ngột.".to_string(),
+        ),
+        (false, true, None, None) => Some(
+            "Chưa khôi phục được hết thiết bị/âm lượng từ phiên trước; sẽ thử lại ở lần mở sau."
+                .to_string(),
+        ),
+        (false, false, None, None) => None,
+    }
+}
+
+/// Checks if a previous session exited abnormally while leaving Windows pointing at VB-Cable
+/// or after bumping endpoint volumes to 100% before switching the default device.
+/// Only restores roles/fields that still match what the previous session applied so we never
+/// overwrite intentional user changes, and retains failed entries for retry on next startup.
+pub fn recover_from_previous_crash() -> Option<String> {
+    let path = recovery_state_path()?;
+    recover_from_path_with(
+        &path,
+        get_default_render_roles,
+        set_default_playback_device_for_role,
+        get_endpoint_volume,
+        set_endpoint_volume_scalar,
+        set_endpoint_mute,
+    )
+}
+
+fn write_unique_corrupt_backup(path: &std::path::Path, bytes: &[u8]) -> Result<PathBuf, String> {
+    use std::io::Write;
+    if let (Some(parent), Some(base_name)) = (path.parent(), path.file_name()) {
+        let prefix = format!("{}.corrupt-", base_name.to_string_lossy());
+        if let Ok(entries) = std::fs::read_dir(parent) {
+            for entry in entries.flatten() {
+                let name = entry.file_name().to_string_lossy().into_owned();
+                if name.starts_with(&prefix)
+                    && name.ends_with(".bak")
+                    && std::fs::read(entry.path()).ok().as_deref() == Some(bytes)
+                {
+                    return Ok(entry.path());
+                }
+            }
+        }
+    }
+
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0);
+    let mut last_err = String::new();
+    for attempt in 0..16u32 {
+        let mut bak_os = path.as_os_str().to_os_string();
+        if attempt == 0 {
+            bak_os.push(format!(".corrupt-{ts}.bak"));
+        } else {
+            bak_os.push(format!(".corrupt-{ts}-{attempt}.bak"));
+        }
+        let bak_path = PathBuf::from(bak_os);
+        match std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&bak_path)
+        {
+            Ok(mut file) => {
+                file.write_all(bytes)
+                    .and_then(|()| file.flush())
+                    .and_then(|()| file.sync_all())
+                    .map_err(|e| format!("ghi tệp sao lưu {} thất bại: {e}", bak_path.display()))?;
+                return Ok(bak_path);
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                last_err = e.to_string();
+                continue;
+            }
+            Err(e) => {
+                return Err(format!("mở tệp sao lưu {} thất bại: {e}", bak_path.display()));
+            }
+        }
+    }
+    Err(format!(
+        "không tạo được tên tệp sao lưu duy nhất ({last_err})"
+    ))
+}
+
+const E_NOTFOUND_HRESULT: i32 = 0x80070490u32 as i32;
+
+unsafe fn query_default_render_role(
+    enumerator: &IMMDeviceEnumerator,
+    role: ERole,
+) -> Result<Option<String>, String> {
+    match enumerator.GetDefaultAudioEndpoint(eRender, role) {
+        Ok(dev) => get_device_id(&dev).map(Some),
+        Err(e) if e.code().0 == E_NOTFOUND_HRESULT => Ok(None),
+        Err(e) => Err(format!("GetDefaultAudioEndpoint failed: {e}")),
+    }
+}
+
+pub fn get_default_render_roles() -> (Result<Option<String>, String>, Result<Option<String>, String>)
+{
+    let _com = match ComScope::new() {
+        Ok(c) => c,
+        Err(e) => return (Err(e.clone()), Err(e)),
+    };
+    let enumerator = match create_device_enumerator() {
+        Ok(en) => en,
+        Err(e) => return (Err(e.clone()), Err(e)),
+    };
+    unsafe {
+        let console = query_default_render_role(&enumerator, eConsole);
+        let multimedia = query_default_render_role(&enumerator, eMultimedia);
+        (console, multimedia)
+    }
+}
+
+pub fn set_default_playback_device_for_role(device_id: &str, role: ERole) -> Result<(), String> {
     let _com = ComScope::new()?;
     let id_h = HSTRING::from(device_id);
 
@@ -337,32 +955,46 @@ pub fn set_default_playback_device(device_id: &str) -> Result<(), String> {
         }
 
         let policy = &*(raw_ptr as *const PolicyConfigRaw);
-        let hr_console = ((*policy.vtbl).set_default_endpoint)(
-            raw_ptr,
-            PCWSTR(id_h.as_ptr()),
-            eConsole,
-        );
-        let hr_multi = ((*policy.vtbl).set_default_endpoint)(
-            raw_ptr,
-            PCWSTR(id_h.as_ptr()),
-            eMultimedia,
-        );
+        let hr_role = ((*policy.vtbl).set_default_endpoint)(raw_ptr, PCWSTR(id_h.as_ptr()), role);
         ((*policy.vtbl).release)(raw_ptr);
 
-        if hr_console.is_err() {
+        if hr_role.is_err() {
             return Err(format!(
-                "SetDefaultEndpoint(eConsole) failed: 0x{:08X}",
-                hr_console.0 as u32
-            ));
-        }
-        if hr_multi.is_err() {
-            return Err(format!(
-                "SetDefaultEndpoint(eMultimedia) failed: 0x{:08X}",
-                hr_multi.0 as u32
+                "SetDefaultEndpoint failed: 0x{:08X}",
+                hr_role.0 as u32
             ));
         }
     }
 
+    Ok(())
+}
+
+/// Restores saved default render roles and returns any role IDs that failed to restore.
+#[allow(dead_code)]
+pub fn restore_default_render_roles(
+    console_id: Option<&str>,
+    multimedia_id: Option<&str>,
+) -> (Option<String>, Option<String>) {
+    let failed_console = console_id.and_then(|cid| {
+        if set_default_playback_device_for_role(cid, eConsole).is_err() {
+            Some(cid.to_string())
+        } else {
+            None
+        }
+    });
+    let failed_multi = multimedia_id.and_then(|mid| {
+        if set_default_playback_device_for_role(mid, eMultimedia).is_err() {
+            Some(mid.to_string())
+        } else {
+            None
+        }
+    });
+    (failed_console, failed_multi)
+}
+
+pub fn set_default_playback_device(device_id: &str) -> Result<(), String> {
+    set_default_playback_device_for_role(device_id, eConsole)?;
+    set_default_playback_device_for_role(device_id, eMultimedia)?;
     Ok(())
 }
 
@@ -389,7 +1021,7 @@ pub fn get_endpoint_volume(device_id: &str) -> Result<(f32, bool), String> {
     }
 }
 
-pub fn set_endpoint_volume(device_id: &str, scalar: f32, mute: bool) -> Result<(), String> {
+pub fn set_endpoint_volume_scalar(device_id: &str, scalar: f32) -> Result<(), String> {
     let _com = ComScope::new()?;
     let enumerator = create_device_enumerator()?;
     let id_h = HSTRING::from(device_id);
@@ -403,8 +1035,614 @@ pub fn set_endpoint_volume(device_id: &str, scalar: f32, mute: bool) -> Result<(
             .map_err(|e| format!("Activate(IAudioEndpointVolume) failed: {e}"))?;
         ep.SetMasterVolumeLevelScalar(scalar.clamp(0.0, 1.0), std::ptr::null())
             .map_err(|e| format!("SetMasterVolumeLevelScalar failed: {e}"))?;
+    }
+    Ok(())
+}
+
+pub fn set_endpoint_mute(device_id: &str, mute: bool) -> Result<(), String> {
+    let _com = ComScope::new()?;
+    let enumerator = create_device_enumerator()?;
+    let id_h = HSTRING::from(device_id);
+
+    unsafe {
+        let dev = enumerator
+            .GetDevice(PCWSTR(id_h.as_ptr()))
+            .map_err(|e| format!("GetDevice failed: {e}"))?;
+        let ep: IAudioEndpointVolume = dev
+            .Activate(CLSCTX_ALL, None)
+            .map_err(|e| format!("Activate(IAudioEndpointVolume) failed: {e}"))?;
         ep.SetMute(BOOL::from(mute), std::ptr::null())
             .map_err(|e| format!("SetMute failed: {e}"))?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::{Cell, RefCell};
+    use std::collections::HashMap;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    fn unique_test_dir(label: &str) -> PathBuf {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        std::env::temp_dir().join(format!(
+            "pure_audio_devices_test_{label}_{}_{nanos}",
+            std::process::id()
+        ))
+    }
+
+    fn vol_entry(
+        id: &str,
+        before_vol: f32,
+        before_mute: bool,
+        applied_vol: Option<f32>,
+        applied_mute: Option<bool>,
+    ) -> SavedVolumeEntry {
+        SavedVolumeEntry {
+            endpoint_id: id.into(),
+            before_vol,
+            before_mute,
+            applied_vol,
+            applied_mute,
+        }
+    }
+
+    fn mk_state(
+        console_id: Option<&str>,
+        multimedia_id: Option<&str>,
+        saved_volumes: Vec<SavedVolumeEntry>,
+        cable_input_id: &str,
+    ) -> RecoveryState {
+        RecoveryState {
+            schema_version: RECOVERY_SCHEMA_VERSION,
+            console_id: console_id.map(str::to_string),
+            multimedia_id: multimedia_id.map(str::to_string),
+            saved_volumes,
+            cable_input_id: cable_input_id.to_string(),
+        }
+    }
+
+    #[test]
+    fn test_recovery_restores_volume_without_role_switch() {
+        let state = mk_state(
+            Some("hp-id"),
+            Some("hp-id"),
+            vec![
+                vol_entry("hp-id", 0.45, false, Some(1.0), None),
+                vol_entry("cable-in", 0.50, false, Some(1.0), None),
+                vol_entry("cable-out", 0.35, true, None, None),
+            ],
+            "cable-in",
+        );
+
+        let cur_vols: HashMap<&str, (f32, bool)> = HashMap::from([
+            ("hp-id", (1.0, false)),
+            ("cable-in", (0.30, false)),
+            ("cable-out", (1.0, false)),
+        ]);
+        let restored_roles = RefCell::new(Vec::new());
+        let scalar_writes = RefCell::new(Vec::new());
+        let mute_writes = RefCell::new(Vec::new());
+
+        let outcome = recover_state_with(
+            &state,
+            || (Ok(Some("hp-id".into())), Ok(Some("hp-id".into()))),
+            |id, role| {
+                restored_roles.borrow_mut().push((id.to_string(), role));
+                Ok(())
+            },
+            |id| cur_vols.get(id).copied().ok_or_else(|| "missing".into()),
+            |id, vol| {
+                scalar_writes.borrow_mut().push((id.to_string(), vol));
+                Ok(())
+            },
+            |id, mute| {
+                mute_writes.borrow_mut().push((id.to_string(), mute));
+                Ok(())
+            },
+        );
+
+        assert!(!outcome.restored_roles);
+        assert_eq!(outcome.restored_volumes, 1);
+        assert_eq!(outcome.remaining, None);
+        assert!(restored_roles.borrow().is_empty());
+        assert_eq!(*scalar_writes.borrow(), vec![("hp-id".to_string(), 0.45)]);
+        assert!(mute_writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_recovery_preserves_user_muted_volume_even_when_role_restored() {
+        let state = mk_state(
+            Some("hp-id"),
+            Some("hp-id"),
+            vec![vol_entry("hp-id", 0.75, false, Some(1.0), None)],
+            "cable",
+        );
+        let reads = Cell::new(0usize);
+        let scalar_writes = RefCell::new(Vec::new());
+        let mute_writes = RefCell::new(Vec::new());
+
+        let outcome = recover_state_with(
+            &state,
+            || (Ok(Some("cable".into())), Ok(Some("cable".into()))),
+            |_id, _role| Ok(()),
+            |_id| {
+                reads.set(reads.get() + 1);
+                Ok((0.12, true))
+            },
+            |id, vol| {
+                scalar_writes.borrow_mut().push((id.to_string(), vol));
+                Ok(())
+            },
+            |id, mute| {
+                mute_writes.borrow_mut().push((id.to_string(), mute));
+                Ok(())
+            },
+        );
+
+        assert!(outcome.restored_roles);
+        assert_eq!(outcome.restored_volumes, 0);
+        assert_eq!(outcome.remaining, None);
+        assert_eq!(reads.get(), 1);
+        assert!(scalar_writes.borrow().is_empty());
+        assert!(mute_writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_recovery_restores_volume_but_keeps_new_user_mute() {
+        let state = mk_state(
+            Some("hp-id"),
+            None,
+            vec![vol_entry("hp-id", 0.75, false, Some(1.0), None)],
+            "cable",
+        );
+        let scalar_writes = RefCell::new(Vec::new());
+        let mute_writes = RefCell::new(Vec::new());
+
+        let outcome = recover_state_with(
+            &state,
+            || (Ok(Some("cable".into())), Ok(Some("hp-id".into()))),
+            |_id, _role| Ok(()),
+            |_id| Ok((1.0, true)),
+            |id, vol| {
+                scalar_writes.borrow_mut().push((id.to_string(), vol));
+                Ok(())
+            },
+            |id, mute| {
+                mute_writes.borrow_mut().push((id.to_string(), mute));
+                Ok(())
+            },
+        );
+
+        assert!(outcome.restored_roles);
+        assert_eq!(outcome.restored_volumes, 1);
+        assert_eq!(outcome.remaining, None);
+        assert_eq!(*scalar_writes.borrow(), vec![("hp-id".to_string(), 0.75)]);
+        assert!(mute_writes.borrow().is_empty());
+    }
+
+    #[test]
+    fn test_recovery_retains_role_when_query_fails_or_missing() {
+        let state = mk_state(Some("hp-console"), Some("hp-multi"), Vec::new(), "cable-in");
+
+        let outcome_err = recover_state_with(
+            &state,
+            || (Err("COM failure".into()), Ok(None)),
+            |_id, _role| panic!("must not set role when query fails or returns None"),
+            |_id| Ok((1.0, false)),
+            |_id, _vol| Ok(()),
+            |_id, _mute| Ok(()),
+        );
+        assert!(!outcome_err.restored_roles);
+        let rem = outcome_err.remaining.expect("must retain unresolved roles");
+        assert_eq!(rem.console_id, Some("hp-console".into()));
+        assert_eq!(rem.multimedia_id, Some("hp-multi".into()));
+
+        let outcome_missing = recover_state_with(
+            &state,
+            || (Ok(None), Ok(Some("other-device".into()))),
+            |_id, _role| panic!("must not set role when missing or user-switched"),
+            |_id| Ok((1.0, false)),
+            |_id, _vol| Ok(()),
+            |_id, _mute| Ok(()),
+        );
+        let rem_missing = outcome_missing.remaining.expect("must retain missing role");
+        assert_eq!(rem_missing.console_id, Some("hp-console".into()));
+        assert_eq!(rem_missing.multimedia_id, None);
+    }
+
+    #[test]
+    fn test_recovery_retains_failed_entries_for_retry() {
+        let dir = unique_test_dir("retain");
+        let path = dir.join("recovery_state.json");
+
+        let fail_entry = vol_entry("hp-fail", 0.25, true, Some(1.0), Some(false));
+        let state = mk_state(
+            Some("hp-console"),
+            Some("hp-multi"),
+            vec![
+                vol_entry("hp-ok", 0.40, false, Some(1.0), None),
+                fail_entry.clone(),
+            ],
+            "cable-in",
+        );
+
+        save_recovery_state_to(&path, &state).expect("initial save");
+        let mut updated = state.clone();
+        updated
+            .saved_volumes
+            .push(vol_entry("extra", 0.60, false, Some(1.0), None));
+        save_recovery_state_to(&path, &updated).expect("atomic overwrite");
+        assert!(!recovery_tmp_path(&path).exists());
+
+        let outcome = recover_state_with(
+            &state,
+            || (Ok(Some("cable-in".into())), Ok(Some("cable-in".into()))),
+            |id, role| {
+                if role == eConsole && id == "hp-console" {
+                    Ok(())
+                } else {
+                    Err("device busy".into())
+                }
+            },
+            |_id| Ok((1.0, false)),
+            |id, _vol| {
+                if id == "hp-ok" {
+                    Ok(())
+                } else {
+                    Err("endpoint unavailable".into())
+                }
+            },
+            |id, _mute| {
+                if id == "hp-ok" {
+                    Ok(())
+                } else {
+                    Err("endpoint unavailable".into())
+                }
+            },
+        );
+
+        assert!(outcome.restored_roles);
+        assert_eq!(outcome.restored_volumes, 1);
+        let rem = outcome.remaining.expect("failed items must be retained");
+        assert_eq!(rem.schema_version, RECOVERY_SCHEMA_VERSION);
+        assert_eq!(rem.console_id, None);
+        assert_eq!(rem.multimedia_id, Some("hp-multi".into()));
+        assert_eq!(rem.saved_volumes, vec![fail_entry]);
+        assert_eq!(rem.cable_input_id, "cable-in");
+
+        save_recovery_state_to(&path, &rem).expect("save remaining");
+        let reloaded: RecoveryState =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(reloaded, rem);
+        assert!(!recovery_tmp_path(&path).exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_recovery_clears_when_all_succeed() {
+        let dir = unique_test_dir("clear");
+        let path = dir.join("recovery_state.json");
+
+        let state = mk_state(
+            Some("hp-id"),
+            Some("hp-id"),
+            vec![
+                vol_entry("hp-id", 0.42, false, Some(1.0), None),
+                vol_entry("cable-in", 0.70, false, Some(1.0), None),
+            ],
+            "cable-in",
+        );
+        save_recovery_state_to(&path, &state).expect("seed recovery file");
+        assert!(path.exists());
+
+        let outcome = recover_state_with(
+            &state,
+            || (Ok(Some("cable-in".into())), Ok(Some("cable-in".into()))),
+            |_id, _role| Ok(()),
+            |_id| Ok((1.0, false)),
+            |_id, _vol| Ok(()),
+            |_id, _mute| Ok(()),
+        );
+
+        assert!(outcome.restored_roles);
+        assert_eq!(outcome.restored_volumes, 2);
+        assert_eq!(outcome.remaining, None);
+
+        if let Some(ref rem) = outcome.remaining {
+            save_recovery_state_to(&path, rem).unwrap();
+        } else {
+            std::fs::remove_file(&path).unwrap();
+        }
+        assert!(!path.exists());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_partial_setter_failure_retains_only_failed_field() {
+        let entry = vol_entry("hp-id", 0.35, true, Some(1.0), Some(false));
+        let mut scalar_calls = 0usize;
+        let mut mute_calls = 0usize;
+        let out = restore_volume_entry_with(
+            &entry,
+            &|_id| Ok((1.0, false)),
+            &mut |_id, _v| {
+                scalar_calls += 1;
+                Ok(())
+            },
+            &mut |_id, _m| {
+                mute_calls += 1;
+                Err("mute write failed".into())
+            },
+        );
+        assert!(out.restored);
+        assert_eq!(scalar_calls, 1);
+        assert_eq!(mute_calls, 1);
+        assert_eq!(
+            out.remaining,
+            Some(vol_entry("hp-id", 0.35, true, None, Some(false)))
+        );
+
+        // Under tightened 0.005 tolerance, 0.99 must NOT match applied_vol = Some(1.0).
+        let tol_entry = vol_entry("hp-tol", 0.40, false, Some(1.0), None);
+        let tol_out = restore_volume_entry_with(
+            &tol_entry,
+            &|_id| Ok((0.99, false)),
+            &mut |_id, _v| panic!("0.99 must not match 1.0 under 0.005 tolerance"),
+            &mut |_id, _m| panic!("mute must not be touched"),
+        );
+        assert!(!tol_out.restored);
+        assert_eq!(tol_out.remaining, None);
+    }
+
+    #[test]
+    fn test_stop_role_recovery_preserves_user_switched_device() {
+        let state = mk_state(Some("hp-old"), Some("hp-old"), Vec::new(), "cable");
+        let restored = RefCell::new(Vec::new());
+
+        let outcome = recover_state_with(
+            &state,
+            || (Ok(Some("usb-dac".into())), Ok(Some("cable".into()))),
+            |id, role| {
+                restored.borrow_mut().push((id.to_string(), role));
+                Ok(())
+            },
+            |_id| Ok((1.0, false)),
+            |_id, _vol| Ok(()),
+            |_id, _mute| Ok(()),
+        );
+
+        assert!(outcome.restored_roles);
+        assert_eq!(outcome.remaining, None);
+        assert_eq!(*restored.borrow(), vec![("hp-old".to_string(), eMultimedia)]);
+    }
+
+    #[test]
+    fn test_legacy_3tuple_recovery_json_migrates_cleanly() {
+        let legacy_json = r#"{
+            "console_id": "hp-1",
+            "multimedia_id": "hp-1",
+            "saved_volumes": [
+                ["hp-1", 0.45, false],
+                ["hp-muted", 0.30, true]
+            ],
+            "cable_input_id": "cable-in"
+        }"#;
+        let parsed: RecoveryState = serde_json::from_str(legacy_json).expect("legacy parse");
+        assert_eq!(parsed.schema_version, RECOVERY_SCHEMA_VERSION);
+        assert_eq!(
+            parsed.saved_volumes,
+            vec![
+                vol_entry("hp-1", 0.45, false, Some(1.0), None),
+                vol_entry("hp-muted", 0.30, true, None, None),
+            ]
+        );
+    }
+
+    #[test]
+    fn test_corrupt_recovery_json_reports_error_with_path() {
+        let dir = unique_test_dir("corrupt");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recovery_state.json");
+        std::fs::write(&path, "{ not valid json").unwrap();
+
+        // Even if a legacy .corrupt.bak directory exists, backup must go to a unique file.
+        let legacy_bak_dir = PathBuf::from(format!("{}.corrupt.bak", path.display()));
+        std::fs::create_dir_all(&legacy_bak_dir).unwrap();
+
+        let msg = recover_from_path_with(
+            &path,
+            || (Ok(None), Ok(None)),
+            |_id, _role| Ok(()),
+            |_id| Ok((1.0, false)),
+            |_id, _vol| Ok(()),
+            |_id, _mute| Ok(()),
+        )
+        .expect("corrupt recovery file must return warning message");
+
+        assert!(
+            msg.contains(&path.display().to_string()) && msg.contains("đã sao lưu tới"),
+            "message must include path and backup path: {msg}"
+        );
+        let bak_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("recovery_state.json.corrupt-") && name.ends_with(".bak")
+            })
+            .collect();
+        assert_eq!(bak_files.len(), 1, "expected exactly 1 timestamped backup");
+        assert_eq!(
+            std::fs::read(bak_files[0].path()).unwrap(),
+            b"{ not valid json"
+        );
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupt_recovery_invalid_utf8_and_backup_error() {
+        let dir = unique_test_dir("corrupt_utf8");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recovery_state.json");
+        let raw = vec![0xFF, 0xFE, 0x00, 0x80, b'b', b'a', b'd'];
+        std::fs::write(&path, &raw).unwrap();
+
+        let msg = recover_from_path_with(
+            &path,
+            || (Ok(None), Ok(None)),
+            |_id, _role| Ok(()),
+            |_id| Ok((1.0, false)),
+            |_id, _vol| Ok(()),
+            |_id, _mute| Ok(()),
+        )
+        .expect("invalid utf-8 recovery file must return warning");
+
+        assert!(
+            msg.contains("đã sao lưu tới"),
+            "invalid utf-8 must be backed up verbatim: {msg}"
+        );
+        let bak_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("recovery_state.json.corrupt-") && name.ends_with(".bak")
+            })
+            .collect();
+        assert_eq!(bak_files.len(), 1);
+        assert_eq!(std::fs::read(bak_files[0].path()).unwrap(), raw);
+
+        // Unwritable / missing parent directory must return Err (never claim success).
+        let bad_parent = dir.join("not_a_dir");
+        std::fs::write(&bad_parent, "x").unwrap();
+        assert!(write_unique_corrupt_backup(&bad_parent.join("state.json"), &raw).is_err());
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_instance_lock_distinguishes_already_running_from_io_error() {
+        let dir = unique_test_dir("lock");
+        let lock_path = dir.join("instance.lock");
+
+        let guard1 = acquire_instance_lock_at(&lock_path).expect("first lock must succeed");
+        assert_eq!(
+            acquire_instance_lock_at(&lock_path).err(),
+            Some(InstanceLockError::AlreadyRunning)
+        );
+        drop(guard1);
+        let guard2 =
+            acquire_instance_lock_at(&lock_path).expect("lock must succeed after first drop");
+        drop(guard2);
+
+        // Parent path is an existing regular file -> must return Io(_), not AlreadyRunning.
+        let file_as_dir = dir.join("not_a_dir");
+        std::fs::write(&file_as_dir, "x").unwrap();
+        let bad_lock = file_as_dir.join("instance.lock");
+        assert!(matches!(
+            acquire_instance_lock_at(&bad_lock),
+            Err(InstanceLockError::Io(_))
+        ));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn test_recovery_surfaces_remove_file_error_when_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let dir = unique_test_dir("busy_cleanup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recovery_state.json");
+        let state = RecoveryState {
+            schema_version: RECOVERY_SCHEMA_VERSION,
+            console_id: Some("old-hp".to_string()),
+            multimedia_id: None,
+            saved_volumes: Vec::new(),
+            cable_input_id: "cable-in".to_string(),
+        };
+        save_recovery_state_to(&path, &state).unwrap();
+
+        // Hold FILE_SHARE_READ only so reading succeeds while delete fails on Windows.
+        let holder = std::fs::OpenOptions::new()
+            .read(true)
+            .share_mode(1)
+            .open(&path)
+            .unwrap();
+
+        let msg_locked = recover_from_path_with(
+            &path,
+            || (Ok(Some("cable-in".to_string())), Ok(None)),
+            |_id, _role| Ok(()),
+            |_id| Ok((1.0, false)),
+            |_id, _vol| Ok(()),
+            |_id, _mute| Ok(()),
+        )
+        .expect("cleanup failure must return warning message");
+        assert!(
+            msg_locked.contains("chưa xóa được tệp khôi phục")
+                && msg_locked.contains(&path.display().to_string()),
+            "unexpected warning message: {msg_locked}"
+        );
+        assert!(path.exists(), "locked recovery file must still exist");
+
+        drop(holder);
+
+        let msg_unlocked = recover_from_path_with(
+            &path,
+            || (Ok(Some("old-hp".to_string())), Ok(None)),
+            |_id, _role| Ok(()),
+            |_id| Ok((1.0, false)),
+            |_id, _vol| Ok(()),
+            |_id, _mute| Ok(()),
+        );
+        assert_eq!(msg_unlocked, None);
+        assert!(!path.exists(), "unlocked recovery file must be deleted");
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_corrupt_recovery_deduplicates_identical_backups() {
+        let dir = unique_test_dir("corrupt_dedup");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("recovery_state.json");
+        let raw = b"{ duplicate bad json";
+        std::fs::write(&path, raw).unwrap();
+
+        for _ in 0..3 {
+            let msg = recover_from_path_with(
+                &path,
+                || (Ok(None), Ok(None)),
+                |_id, _role| Ok(()),
+                |_id| Ok((1.0, false)),
+                |_id, _vol| Ok(()),
+                |_id, _mute| Ok(()),
+            )
+            .expect("corrupt file must warn");
+            assert!(msg.contains("đã sao lưu tới"), "unexpected msg: {msg}");
+        }
+
+        let bak_files: Vec<_> = std::fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|e| e.ok())
+            .filter(|e| {
+                let name = e.file_name().to_string_lossy().into_owned();
+                name.starts_with("recovery_state.json.corrupt-") && name.ends_with(".bak")
+            })
+            .collect();
+        assert_eq!(bak_files.len(), 1, "identical corrupt backups must dedupe");
+        assert_eq!(std::fs::read(bak_files[0].path()).unwrap(), raw);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
