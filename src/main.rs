@@ -2,6 +2,7 @@
 
 mod audio;
 mod dsp;
+mod player;
 mod ui;
 
 use audio::devices::scan_audio_topology;
@@ -79,23 +80,23 @@ fn lerp_rgb(a: [f32; 3], b: [f32; 3], t: f32) -> [f32; 3] {
     ]
 }
 
-/// Builds a crisp 64x64 RGBA window/taskbar icon matching `assets/PureAudio.ico`.
+/// Builds a crisp 64x64 RGBA window/taskbar icon matching `assets/PureAudio.ico`
+/// (WinUI 5-Bar Wave: matte #262626 tile, #3E3E3E rim, #60CDFF & #F3F3F3 bars).
 fn build_app_icon() -> egui::IconData {
     const SIZE: u32 = 64;
     let mut rgba = Vec::with_capacity((SIZE * SIZE * 4) as usize);
 
-    let emerald = [16.0_f32, 185.0, 129.0];
-    let emerald_bright = [52.0_f32, 211.0, 153.0];
-    let cyan = [34.0_f32, 211.0, 238.0];
-    let bg_top = [10.0_f32, 15.0, 28.0];
-    let bg_bottom = [13.0_f32, 25.0, 36.0];
+    let tile_bg = [38.0_f32, 38.0, 38.0]; // #262626
+    let border_col = [62.0_f32, 62.0, 62.0]; // #3E3E3E
+    let accent = [96.0_f32, 205.0, 255.0]; // #60CDFF
+    let white = [243.0_f32, 243.0, 243.0]; // #F3F3F3
 
     let bars: [(f32, f32, [f32; 3]); 5] = [
-        (16.0, 7.0, cyan),
-        (24.0, 13.0, emerald),
-        (32.0, 19.0, emerald_bright),
-        (40.0, 12.0, emerald),
-        (48.0, 8.0, cyan),
+        (13.0, 6.0, accent),
+        (22.5, 12.3, accent),
+        (32.0, 18.6, white),
+        (41.5, 12.3, accent),
+        (51.0, 6.0, accent),
     ];
 
     for y in 0..SIZE {
@@ -105,7 +106,7 @@ fn build_app_icon() -> egui::IconData {
             let cx = fx - 32.0;
             let cy = fy - 32.0;
 
-            let box_dist = sd_rounded_box(cx, cy, 30.0, 30.0, 14.0);
+            let box_dist = sd_rounded_box(cx, cy, 30.0, 30.0, 12.6);
             let outer_alpha = (0.5 - box_dist).clamp(0.0, 1.0);
 
             if outer_alpha <= 0.0 {
@@ -113,25 +114,16 @@ fn build_app_icon() -> egui::IconData {
                 continue;
             }
 
-            let grad_t = ((fy - 2.0) / 60.0).clamp(0.0, 1.0);
-            let mut rgb = lerp_rgb(bg_top, bg_bottom, grad_t);
-            let radial = (1.0 - ((cx * cx + cy * cy).sqrt() / 34.0)).clamp(0.0, 1.0);
-            rgb = lerp_rgb(rgb, [14.0, 44.0, 46.0], radial * radial * 0.55);
+            let mut rgb = tile_bg;
 
-            let border_dist = (box_dist + 0.85).abs();
-            let border_cov = (1.15 - border_dist).clamp(0.0, 1.0);
+            let border_dist = (box_dist + 0.8).abs();
+            let border_cov = (0.95 - border_dist).clamp(0.0, 1.0);
             if border_cov > 0.0 {
-                let border_t = ((fx + fy) / 128.0).clamp(0.0, 1.0);
-                let border_col = lerp_rgb(emerald_bright, cyan, border_t);
-                rgb = lerp_rgb(rgb, border_col, border_cov * 0.88);
+                rgb = lerp_rgb(rgb, border_col, border_cov);
             }
 
             for &(bx, half_h, bar_col) in &bars {
-                let d_bar = sd_rounded_box(fx - bx, cy, 2.2, half_h, 2.2);
-                if d_bar > 0.0 {
-                    let glow = (-d_bar * 0.45).exp() * 0.28;
-                    rgb = lerp_rgb(rgb, bar_col, glow);
-                }
+                let d_bar = sd_rounded_box(fx - bx, cy, 2.65, half_h, 2.65);
                 let bar_cov = (0.5 - d_bar).clamp(0.0, 1.0);
                 if bar_cov > 0.0 {
                     rgb = lerp_rgb(rgb, bar_col, bar_cov);

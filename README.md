@@ -1,112 +1,115 @@
+<div align="center">
+
+<img src="assets/logo.png" width="76" alt="PureAudio logo" />
+
 # PureAudio
 
-Ứng dụng tối ưu hóa âm thanh toàn hệ thống **1 chạm** viết hoàn toàn bằng **Rust** (`~6 MB`), hoạt động trên **Windows 10/11 (64-bit)** khi thiết bị/driver hỗ trợ **WASAPI Exclusive** và đã cài **VB-CABLE** — cả chip âm thanh tích hợp (Realtek, Conexant...) lẫn **USB DAC rời** — bằng đường truyền **WASAPI Exclusive** (ưu tiên **PCM 24-bit**, có thể đàm phán **PCM32** hoặc **PCM16** tùy thiết bị) và lõi xử lý tín hiệu số **64-bit float (`f64`)**.
+**Tối ưu âm thanh 64-bit DSP & phát nhạc trực tiếp WASAPI Exclusive cho Windows 10/11 — viết thuần bằng Rust (~8.5 MB).**
+
+[![Release](https://img.shields.io/github/v/release/Duc1011/pure-audio?color=10b981&label=Release)](https://github.com/Duc1011/pure-audio/releases/latest)
+[![Platform](https://img.shields.io/badge/Platform-Windows%2010%2F11%20x64-0ea5e9)](#cài-đặt-nhanh)
+[![Built with Rust](https://img.shields.io/badge/Built%20with-Rust-f97316)](#build-từ-mã-nguồn)
+[![License: MIT](https://img.shields.io/badge/License-MIT-64748b)](LICENSE)
+
+[Tải bản mới nhất](https://github.com/Duc1011/pure-audio/releases/latest) · [3 Chế độ](#3-chế-độ-hoạt-động) · [Giao diện](#giao-diện-thực-tế) · [Tính năng](#tính-năng-nổi-bật) · [Cài đặt nhanh](#cài-đặt-nhanh) · [Chi tiết kỹ thuật](#chi-tiết-kỹ-thuật)
+
+</div>
 
 ---
 
-## Tải về (GitHub Releases)
+## 3 chế độ hoạt động
 
-- **Bản phát hành mới nhất:** [Tải PureAudio tại GitHub Releases](https://github.com/Duc1011/pure-audio/releases/latest)
-- Không cần cài Rust hay .NET — chỉ cần tải file `.exe` (hoặc `.zip`) và chạy trực tiếp.
+| Chế độ | Nguồn âm thanh | Đường truyền tín hiệu | Phù hợp khi |
+|---|---|---|---|
+| **Toàn hệ thống (1 chạm)** | Chrome, Spotify, YouTube, Game... | Windows Mixer → VB-CABLE → 64-bit DSP → WASAPI Exclusive | Nghe & xem hằng ngày toàn máy |
+| **Mode D1 — Native Bit-Perfect** | File nhạc trên máy (FLAC, WAV, AIFF...) | Decoder → WASAPI Exclusive (khóa rate gốc, tắt DSP) | Nghe lossless thuần khiết, không qua Windows Mixer & VB-CABLE |
+| **Mode D2 — Direct Hi-Res DSP** | File nhạc trên máy (FLAC, WAV, MP3, M4A...) | Decoder `f64` → 64-bit DSP → WASAPI Exclusive | Phát file trực tiếp nhưng vẫn chỉnh EQ / Loudness / Crossfeed |
 
----
+> [!NOTE]
+> Chế độ **Toàn hệ thống (Tab 1)** đi qua Windows Shared Mixer trước khi vào VB-CABLE nên không phải bit-perfect toàn tuyến. Để phát nguyên bản không qua Mixer, hãy dùng **Mode D1 (Tab 2)**.
 
-## Tính năng chính
-
-- **1-Click System-Wide Optimizer:** Bật/tắt toàn bộ chuỗi xử lý chỉ với 1 nút nguồn, tự động chuyển thiết bị phát mặc định sang VB-Cable khi bật và tự động khôi phục lại như cũ khi tắt hoặc đóng app.
-- **Tương thích Windows 10/11 (64-bit) & Exclusive Render:** Hỗ trợ các thiết bị âm thanh có driver tương thích **WASAPI Exclusive** khi dùng cùng **VB-CABLE**; ưu tiên đẩy trực tiếp tín hiệu PCM 24-bit trên thiết bị hỗ trợ Exclusive (có thể đàm phán PCM32 hoặc PCM16) qua **WASAPI Exclusive Mode** phía đầu ra để bỏ qua Windows Shared Mixer phía render và phát hiện OEM APO trong registry (**Nahimic, Dolby Audio, DTS Audio, Waves MaxxAudio, Sonic Studio, Bang & Olufsen**). *(Lưu ý kỹ thuật: chế độ toàn hệ thống qua VB-CABLE vẫn đi qua Windows Shared Mixer phía đầu vào, vì vậy không phải là bit-perfect toàn tuyến cho mọi nguồn nhạc).*
-- **Lõi DSP 64-bit Float (`f64`) — Zero-Allocation Real-Time:**
-  - **Mastering 3-Band Tone (`Linear-Phase FIR 4096 taps`, hằng số độ trễ):**
-    - `BASS` (**85 Hz**, Low-Shelf, `Q = 0.71`): sâu và gọn, né vùng gây ù `200–350 Hz`.
-    - `VOCAL` (**2.2 kHz**, Peaking, `Q = 0.90`): rõ giọng hát, không chói gắt.
-    - `TREBLE` (**9.5 kHz**, High-Shelf, `Q = 0.71`): thoáng và tơi, né vùng rít `4–6 kHz`.
-  - **Zero-Gap FIR Crossfade (20 ms):** Đồng bộ độ trễ 4096 mẫu cho cả nhánh EQ phẳng lẫn EQ đang bật, kèm bước pre-warm trước khi trộn mượt — không hụt âm khi đi qua ngưỡng `85%` Loudness. *(Lưu ý độ trễ: chế độ live cố định độ trễ DSP khoảng **87,6 ms** ở 48 kHz — `4205` mẫu, kể cả khi tắt FIR/Limiter — để bật/tắt trực tiếp không lặp/rớt mẫu; cần lưu ý nếu dùng cho game hoặc video nhạy trễ).*
-  - **Dynamic Loudness (bù âm theo volume):** Tự động bù nhẹ Sub-bass & Treble khi nghe ở âm lượng nhỏ (`< 85%`).
-  - **A/B Comparison đồng bộ trễ (Auto-Gain):** Chuyển nhanh giữa nhánh đã xử lý và nhánh khô (bypass toàn bộ FIR EQ, AutoEq, Loudness và Crossfeed) với độ trễ khớp tuyệt đối và tự bù độ lớn.
-  - **AutoEq (`.txt`) Import:** Hỗ trợ nạp file ParametricEQ `.txt` chuẩn AutoEq và chồng trực tiếp lên 3 thanh Mastering.
-  - **BS2B Crossfeed (`700 Hz / 4.5 dB`, bù phẳng unity):** `H_hi + H_lo = 1.0`, đáp tuyến mono phẳng `0 dB` và `0°` lệch pha toàn dải `20 Hz – 20 kHz`.
-  - **Rubato FFT Resampler (`FftFixedIn<f64>`):** Tự động tăng độ dài bộ lọc theo tỷ lệ giảm mẫu (ngăn aliasing ngoài dải cho `96/192 -> 48 kHz`), pass-through khi trùng sample rate.
-  - **Gain Boost (`0.0 dB` → `+12.0 dB`) + BS.1770-4 True-Peak Limiter (`-0.3 dBTP`):** Detector polyphase sinc 8×24 tap + lookahead hold/moving-average envelope chống inter-sample peak không cần hard-clip từng mẫu.
-  - **TPDF 24-bit Dithering & chuẩn hóa signed PCM chính xác (`2^(N-1)`):** Áp dụng dither đúng 1 lần duy nhất tại bước lượng tử hóa cuối.
-- **Ổn định & an toàn phần cứng:**
-  - Lưu riêng `eConsole`/`eMultimedia`, không tự bỏ mute nếu người dùng đang mute, xác minh lại volume sau khi đặt và lưu trạng thái phục hồi tại `%APPDATA%\PureAudio\recovery_state.json` phòng trường hợp thoát đột ngột.
-  - Hỗ trợ capture `f32`, `i32`, `i24` packed, `i16` và downmix đa kênh sang stereo; theo dõi rõ underrun, dropped capture frames, silence chèn và drift trim.
-  - Lưu cấu hình tại `%APPDATA%\PureAudio\config.json` (hoạt động ổn định dù đặt `.exe` ở bất kỳ thư mục nào).
-- **Giao diện Studio (`eframe` / `egui`):** Phổ nhạc **FFT 64 băng tần** thời gian thực chạy phía sau đường đáp tuyến EQ 20 Hz – 20 kHz, thanh đo VU stereo 32 bóng LED thẳng hàng.
+> [!WARNING]
+> **Mode D1** bỏ qua hoàn toàn âm lượng số để giữ bit-exact. Hãy **giảm âm lượng phần cứng trên DAC / ampli / tai nghe** trước khi bấm phát.
 
 ---
 
-## Kiến trúc đường truyền tín hiệu
+## Giao diện thực tế
+
+| Tab 1 — Toàn hệ thống (64-bit DSP) | Tab 2 — Phát trực tiếp (Mode D1 Bit-Perfect) |
+|---|---|
+| ![PureAudio Tab 1 - Toàn hệ thống](assets/screenshot-system-dsp.png) | ![PureAudio Tab 2 - Phát trực tiếp Mode D](assets/screenshot-direct-player.png) |
+
+---
+
+## Tính năng nổi bật
+
+- **Lõi DSP 64-bit Float (`f64`):** Mastering 3-Band Tone (`Linear-Phase FIR 4096 taps`), AutoEq (`.txt`), Dynamic Loudness ISO 226, BS2B Crossfeed phẳng pha, True-Peak Limiter `-0.3 dBTP` và TPDF Dither.
+- **WASAPI Exclusive & Auto Sample Rate:** Ưu tiên PCM 24/32-bit ở ngõ ra, bỏ qua Windows Shared Mixer phía render và nhận diện OEM APO trong registry (Nahimic, Dolby, DTS, MaxxAudio, Sonic Studio, B&O).
+- **So sánh A/B đồng bộ độ trễ:** Chuyển nhanh giữa âm gốc và âm đã chỉnh không lệch nhịp, tự cân bằng âm lượng (gồm cả `preamp` của AutoEq).
+- **Giải mã thuần Rust (`symphonia 0.5`):** Mở trực tiếp `.flac`, `.wav`/`.wave`, `.aif`/`.aiff`, `.alac`, `.mp3`, `.m4a`, `.aac`, `.ogg`/`.oga`, `.mka` *(tùy codec được `symphonia 0.5` hỗ trợ bên trong container)*.
+- **An toàn phần cứng & khôi phục sự cố:** Tự lưu/khôi phục riêng `eConsole`, `eMultimedia` & `eCommunications` (trả lại mức âm lượng trước rồi mới chuyển loa mặc định) tại `%APPDATA%\PureAudio\`, không tự ý bỏ mute của người dùng.
+- **Thu âm không phụ thuộc quyền Mic:** Tab 1 bắt tín hiệu bằng **WASAPI Loopback** trực tiếp trên `CABLE Input` (không lệ thuộc Microphone Privacy hay trạng thái `CABLE Output`).
+- **Nhẹ & chạy độc lập:** Một file `.exe` duy nhất (`~8.5 MB`), giao diện **Windows 11 Fluent Dark** (`egui`) responsive kèm phổ FFT 64 băng tần & thanh VU stereo, không cần cài .NET hay Rust.
+
+---
+
+## Cài đặt nhanh
+
+1. Tải `PureAudio.exe` (hoặc `.zip`) tại **[GitHub Releases](https://github.com/Duc1011/pure-audio/releases/latest)**.
+2. *(Chỉ cần nếu dùng **Tab 1 — Toàn hệ thống**)* Cài [VB-Audio Virtual Cable](https://vb-audio.com/Cable/) bằng quyền **Administrator** (1 lần duy nhất). **Tab 2 (Mode D) dùng ngay, không cần VB-CABLE.**
+3. Mở **`PureAudio.exe`**, chọn chế độ và bấm kích hoạt. Khi tắt hoặc đóng app, thiết bị mặc định của Windows sẽ tự động khôi phục.
+
+---
+
+## Chi tiết kỹ thuật
+
+<details>
+<summary><strong>Thông số DSP, độ trễ & lưu ý vận hành</strong></summary>
+
+- **3-Band Mastering (`Linear-Phase FIR 4096 taps`):** `BASS` 85 Hz (Low-Shelf, Q 0.71) · `VOCAL` 2.2 kHz (Peaking, Q 0.90) · `TREBLE` 9.5 kHz (High-Shelf, Q 0.71) · hỗ trợ chồng AutoEq `.txt`.
+- **Độ trễ cố định (Zero-Gap Crossfade 20 ms):** Chế độ DSP live giữ độ trễ cố định ~**87,6 ms** ở 48 kHz (`4205` mẫu, kể cả khi tắt FIR/Limiter) để bật/tắt trực tiếp không gây hụt âm, lặp mẫu hay lệch pha khi đi qua mốc `85%` Loudness. Cân nhắc khi dùng cho game/video nhạy độ trễ.
+- **Resampler & Limiter:** `rubato::FftFixedIn<f64>` (pass-through khi trùng sample rate, tự chặn tỷ lệ vượt ngân sách bộ nhớ) · BS.1770-4 True-Peak Limiter `8×24` polyphase sinc + lookahead hold envelope (`-0.3 dBTP`) · TPDF Dither áp dụng đúng 1 lần tại bước lượng tử hóa cuối (`2^(N-1)`).
+- **Chuyển D1 ↔ D2 khi đang phát:** App mở lại phiên WASAPI Exclusive tại vị trí hiện tại (không zero-gap) để tái đàm phán đúng định dạng phần cứng.
+- **Định dạng Mode D:** Mode D1 khóa đúng sample rate gốc và không cắt cụt bit-depth (`16 → 16/24/32`, `24 → 24/32`, `32 → 32`); Mode D2 giữ nguyên đường `f64`, tự fallback `[192, 176.4, 96, 88.2, 48, 44.1] kHz` khi DAC không hỗ trợ rate gốc.
+- **Dữ liệu người dùng:** Lưu cấu hình (`config.json`) và trạng thái phục hồi (`recovery_state.json`) tại `%APPDATA%\PureAudio\`.
+
+</details>
+
+<details>
+<summary><strong>Sơ đồ đường truyền & cấu trúc mã nguồn</strong></summary>
 
 ```text
-Mọi App trên Windows (Chrome, Spotify, YouTube, Game...)
-   │
-   ▼
-VB-Audio Virtual Cable (CABLE Input -> CABLE Output)
-   │
-   ▼
-[PureAudio Engine — Xử lý 64-bit Float (f64) trên luồng Pro Audio]
-   ├── Preamp (0.0 dB mặc định, hoặc theo AutoEq)
-   ├── Linear-Phase FIR EQ (4096 taps, hằng số độ trễ, Zero-Gap Crossfade 20 ms)
-   ├── Rubato FFT Resampler (FftFixedIn<f64>, tỷ lệ động theo downsampling)
-   ├── BS2B Crossfeed (unity-sum phẳng mono, tùy chọn)
-   ├── Master Volume & Gain Boost + A/B Auto-Gain (ramp mượt)
-   ├── BS.1770-4 True-Peak Limiter (8x24 sinc + lookahead hold envelope, -0.3 dBTP)
-   └── 24-bit TPDF Dither (2^(N-1) scale) + 64-band FFT Spectrum Telemetry
-   │
-   ▼
-WASAPI Exclusive Mode (24-bit / 48 kHz–96 kHz) ──▶ Tai nghe dây / USB DAC
+[Tab 1 — Toàn hệ thống]
+Windows Apps ─▶ VB-CABLE Input ─▶ (WASAPI Loopback) ─▶ PureAudio 64-bit DSP ─▶ WASAPI Exclusive ─▶ Tai nghe / USB DAC
+
+[Tab 2 — Mode D (Không qua VB-CABLE)]
+File nhạc ─▶ Symphonia 0.5 ─┬─ D1 (Native Bit-Perfect) ─▶ WASAPI Exclusive ─▶ Tai nghe / USB DAC
+                            └─ D2 (Direct Hi-Res DSP)  ─▶ 64-bit DSP ─▶ WASAPI Exclusive
 ```
-
----
-
-## Hướng dẫn sử dụng (3 bước)
-
-1. Tải **PureAudio** từ [GitHub Releases](https://github.com/Duc1011/pure-audio/releases/latest).
-2. Cài đặt **VB-Audio Virtual Cable** (chỉ 1 lần duy nhất): tải miễn phí tại https://vb-audio.com/Cable/, giải nén và chạy `VBCABLE_Setup_x64.exe` bằng quyền **Administrator**.
-3. Mở **`PureAudio.exe`**, bấm **nút nguồn tròn ở giữa** để kích hoạt **Pure 64-bit Exclusive**. Khi muốn quay về mặc định Windows, chỉ cần bấm tắt hoặc đóng app.
-
----
-
-## Cấu trúc thư mục
 
 ```text
 pure-audio/
-├── .github/workflows/release.yml  # Tự động test, build & tạo GitHub Release
-├── assets/PureAudio.ico           # Icon ứng dụng (nhúng trực tiếp vào .exe)
-├── build.rs                       # Nhúng icon vào resource của Windows .exe
-├── src/
-│   ├── main.rs                    # Điểm vào app, gắn icon cửa sổ, CLI --probe
-│   ├── ui.rs                      # Giao diện Studio Dashboard (eframe/egui)
-│   ├── audio/
-│   │   ├── devices.rs             # Quét thiết bị, nhận diện OEM APO, IPolicyConfig
-│   │   └── wasapi_engine.rs       # Capture/Render WASAPI Exclusive + chống trôi clock
-│   └── dsp/
-│       ├── mod.rs                 # DspPipeline f64, FIR crossfade, A/B, Dither
-│       ├── fir_eq.rs              # Linear-Phase FIR, 3-Band Tone, ISO 226, AutoEq
-│       ├── spectrum.rs            # Phân tích phổ nhạc FFT 64 băng tần
-│       ├── crossfeed.rs           # BS2B stereo crossfeed
-│       ├── limiter.rs             # 8x oversampled (24 taps/phase) True-Peak Limiter
-│       └── resampler.rs           # Rubato FftFixedIn f64 resampler
-├── Cargo.toml
-├── LICENSE
-└── README.md
+├── .github/workflows/       # CI (test + strict clippy) & Release tự động
+├── assets/                  # logo.png, PureAudio.ico (nhúng qua build.rs) & screenshots
+└── src/
+    ├── main.rs              # Điểm vào ứng dụng & CLI --probe
+    ├── ui.rs                # Giao diện Windows 11 Fluent Dark (eframe/egui)
+    ├── audio/               # devices.rs (APO, IPolicyConfig), wasapi_engine.rs
+    ├── dsp/                 # mod.rs, fir_eq.rs, resampler.rs, crossfeed.rs, limiter.rs, spectrum.rs
+    └── player/              # mod.rs, decoder.rs (Symphonia), engine.rs (D1 / D2)
 ```
+
+</details>
 
 ---
 
-## Build & Kiểm thử từ mã nguồn
+## Build từ mã nguồn
 
-Yêu cầu: Windows 10/11 (64-bit), Rust toolchain (MSVC) và Visual Studio Build Tools (C++ workload).
+Yêu cầu: Windows 10/11 (64-bit), Rust toolchain (MSVC) và Visual Studio Build Tools (C++).
 
 ```powershell
-# Chạy toàn bộ unit test
-cargo test
-
-# Build bản Release tối ưu (nhúng sẵn icon)
-cargo build --release
-
-# Kiểm tra thiết bị âm thanh, APO, VB-Cable và khả năng WASAPI Exclusive
+cargo test --locked
+cargo build --release --locked
 .\target\release\pure-audio.exe --probe
 ```
 
@@ -114,4 +117,4 @@ cargo build --release
 
 ## Giấy phép
 
-Phát hành theo giấy phép **MIT** — xem chi tiết tại file [LICENSE](LICENSE).
+Phát hành theo giấy phép **MIT** — xem chi tiết tại [LICENSE](LICENSE).

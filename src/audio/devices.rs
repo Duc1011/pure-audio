@@ -3,11 +3,11 @@ use std::ffi::c_void;
 use std::path::PathBuf;
 use windows::core::{GUID, HRESULT, HSTRING, Interface, PCWSTR, PROPVARIANT, PWSTR};
 use windows::Win32::Devices::FunctionDiscovery::PKEY_Device_FriendlyName;
-use windows::Win32::Foundation::{BOOL, RPC_E_CHANGED_MODE};
+use windows::Win32::Foundation::{BOOL, ERROR_MORE_DATA, ERROR_NO_MORE_ITEMS, RPC_E_CHANGED_MODE};
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
-    eCapture, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice, IMMDeviceEnumerator,
-    MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
+    eCapture, eCommunications, eConsole, eMultimedia, eRender, EDataFlow, ERole, IMMDevice,
+    IMMDeviceEnumerator, MMDeviceEnumerator, DEVICE_STATE_ACTIVE,
 };
 use windows::Win32::System::Com::StructuredStorage::{PropVariantClear, PropVariantToStringAlloc};
 use windows::Win32::System::Com::{
@@ -15,7 +15,8 @@ use windows::Win32::System::Com::{
     COINIT_MULTITHREADED, STGM_READ,
 };
 use windows::Win32::System::Registry::{
-    RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ,
+    RegCloseKey, RegEnumValueW, RegOpenKeyExW, HKEY, HKEY_LOCAL_MACHINE, KEY_READ, REG_EXPAND_SZ,
+    REG_MULTI_SZ, REG_SZ,
 };
 
 #[derive(Debug, Clone)]
@@ -40,7 +41,7 @@ pub struct AudioTopology {
 
 impl AudioTopology {
     pub fn has_vb_cable(&self) -> bool {
-        self.cable_input_id.is_some() && self.cable_output_id.is_some()
+        self.cable_input_id.is_some()
     }
 }
 
@@ -109,23 +110,51 @@ pub fn get_device_friendly_name(device: &IMMDevice) -> String {
     }
 }
 
-fn detect_oem_apo_in_registry(device_id: &str) -> Option<String> {
-    // Device ID looks like "{0.0.0.00000000}.{cd2eeec6-266c-4c15-8258-c712c4f58c11}"
-    let (_, guid_part) = device_id.split_once("}.{")?;
-    let guid = format!("{{{guid_part}");
-    let subkey = format!(
-        "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\{guid}\\Properties"
-    );
-    let subkey_w = HSTRING::from(subkey);
+fn decode_utf16le_lossy(bytes: &[u8]) -> String {
+    let units = bytes
+        .as_chunks::<2>()
+        .0
+        .iter()
+        .map(|b| u16::from_le_bytes([b[0], b[1]]));
+    char::decode_utf16(units)
+        .map(|r| r.unwrap_or(char::REPLACEMENT_CHARACTER))
+        .collect()
+}
 
+fn match_apo_name(text: &str) -> Option<&'static str> {
+    let lower = text.to_ascii_lowercase();
+    if lower.contains("nahimic") || lower.contains("a-volute") {
+        Some("Nahimic")
+    } else if lower.contains("dolby") {
+        Some("Dolby Audio")
+    } else if lower.contains("dts") {
+        Some("DTS Audio")
+    } else if lower.contains("maxxaudio") || lower.contains("waves") {
+        Some("Waves MaxxAudio")
+    } else if lower.contains("sonic studio") {
+        Some("Sonic Studio")
+    } else if lower.contains("bang & olufsen") {
+        Some("Bang & Olufsen")
+    } else {
+        None
+    }
+}
+
+fn scan_registry_subkey_for_apo(subkey: &str) -> Option<String> {
+    const MAX_NAME_UNITS: usize = 4096;
+    const MAX_DATA_BYTES: usize = 65536;
+    const MAX_RETRIES_PER_VALUE: u32 = 4;
+
+    let subkey_w = HSTRING::from(subkey);
     unsafe {
         let mut hkey = HKEY::default();
         if RegOpenKeyExW(HKEY_LOCAL_MACHINE, &subkey_w, 0, KEY_READ, &mut hkey).is_err() {
             return None;
         }
         let mut idx = 0u32;
-        let mut name_buf = [0u16; 256];
-        let mut data_buf = [0u8; 512];
+        let mut retries = 0u32;
+        let mut name_buf = vec![0u16; 256];
+        let mut data_buf = vec![0u8; 512];
         let mut detected: Option<String> = None;
 
         loop {
@@ -142,31 +171,50 @@ fn detect_oem_apo_in_registry(device_id: &str) -> Option<String> {
                 Some(data_buf.as_mut_ptr()),
                 Some(&mut data_len),
             );
-            if status.is_err() {
+            if status == ERROR_NO_MORE_ITEMS {
                 break;
             }
-            if data_len >= 4 {
-                let u16_slice = std::slice::from_raw_parts(
-                    data_buf.as_ptr() as *const u16,
-                    (data_len as usize) / 2,
-                );
-                let text = String::from_utf16_lossy(u16_slice).to_ascii_lowercase();
-                let apo_name = if text.contains("nahimic") || text.contains("a-volute") {
-                    Some("Nahimic")
-                } else if text.contains("dolby") {
-                    Some("Dolby Audio")
-                } else if text.contains("dts") {
-                    Some("DTS Audio")
-                } else if text.contains("maxxaudio") || text.contains("waves") {
-                    Some("Waves MaxxAudio")
-                } else if text.contains("sonic studio") {
-                    Some("Sonic Studio")
-                } else if text.contains("bang & olufsen") {
-                    Some("Bang & Olufsen")
-                } else {
-                    None
-                };
-                if let Some(name) = apo_name {
+            if status == ERROR_MORE_DATA {
+                retries += 1;
+                if retries > MAX_RETRIES_PER_VALUE {
+                    retries = 0;
+                    idx += 1;
+                    continue;
+                }
+                let need_data = data_len as usize;
+                let mut grew = false;
+                if need_data > data_buf.len() {
+                    if need_data > MAX_DATA_BYTES {
+                        retries = 0;
+                        idx += 1;
+                        continue;
+                    }
+                    data_buf.resize(need_data, 0);
+                    grew = true;
+                }
+                if !grew {
+                    if name_buf.len() >= MAX_NAME_UNITS {
+                        retries = 0;
+                        idx += 1;
+                        continue;
+                    }
+                    let new_len = (name_buf.len() * 2).min(MAX_NAME_UNITS);
+                    name_buf.resize(new_len, 0);
+                }
+                continue;
+            }
+            retries = 0;
+            if status.is_err() {
+                idx += 1;
+                continue;
+            }
+
+            let is_string_type =
+                val_type == REG_SZ.0 || val_type == REG_EXPAND_SZ.0 || val_type == REG_MULTI_SZ.0;
+            if is_string_type && data_len >= 4 {
+                let len = (data_len as usize).min(data_buf.len());
+                let text = decode_utf16le_lossy(&data_buf[..len]);
+                if let Some(name) = match_apo_name(&text) {
                     detected = Some(name.to_string());
                     break;
                 }
@@ -176,6 +224,21 @@ fn detect_oem_apo_in_registry(device_id: &str) -> Option<String> {
         let _ = RegCloseKey(hkey);
         detected
     }
+}
+
+fn detect_oem_apo_in_registry(device_id: &str) -> Option<String> {
+    // Device ID looks like "{0.0.0.00000000}.{cd2eeec6-266c-4c15-8258-c712c4f58c11}"
+    let (_, guid_part) = device_id.split_once("}.{")?;
+    let guid = format!("{{{guid_part}");
+    for leaf in ["Properties", "FxProperties"] {
+        let subkey = format!(
+            "SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\MMDevices\\Audio\\Render\\{guid}\\{leaf}"
+        );
+        if let Some(name) = scan_registry_subkey_for_apo(&subkey) {
+            return Some(name);
+        }
+    }
+    None
 }
 
 fn enumerate_flow(
@@ -229,6 +292,32 @@ fn enumerate_flow(
     }
 }
 
+fn find_cable_endpoint_id(devices: &[AudioDeviceInfo], preferred: &str) -> Option<String> {
+    devices
+        .iter()
+        .find(|d| {
+            let l = d.name.to_ascii_lowercase();
+            l.contains(preferred) && !l.contains("16ch")
+        })
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.name.to_ascii_lowercase().contains(preferred))
+        })
+        .or_else(|| {
+            devices.iter().find(|d| {
+                let l = d.name.to_ascii_lowercase();
+                l.contains("vb-audio") && l.contains("16ch")
+            })
+        })
+        .or_else(|| {
+            devices
+                .iter()
+                .find(|d| d.name.to_ascii_lowercase().contains("vb-audio"))
+        })
+        .map(|d| d.id.clone())
+}
+
 pub fn scan_audio_topology() -> Result<AudioTopology, String> {
     let _com = ComScope::new()?;
     let enumerator = create_device_enumerator()?;
@@ -261,21 +350,8 @@ pub fn scan_audio_topology() -> Result<AudioTopology, String> {
         })
         .map(|d| d.id.clone());
 
-    let cable_input_id = render_devices
-        .iter()
-        .find(|d| {
-            let l = d.name.to_ascii_lowercase();
-            l.contains("cable input") || (l.contains("vb-audio") && d.is_virtual_cable)
-        })
-        .map(|d| d.id.clone());
-
-    let cable_output_id = capture_devices
-        .iter()
-        .find(|d| {
-            let l = d.name.to_ascii_lowercase();
-            l.contains("cable output") || (l.contains("vb-audio") && d.is_virtual_cable)
-        })
-        .map(|d| d.id.clone());
+    let cable_input_id = find_cable_endpoint_id(&render_devices, "cable input");
+    let cable_output_id = find_cable_endpoint_id(&capture_devices, "cable output");
 
     Ok(AudioTopology {
         render_devices,
@@ -380,9 +456,17 @@ pub struct RecoveryState {
     pub schema_version: u32,
     pub console_id: Option<String>,
     pub multimedia_id: Option<String>,
+    #[serde(default)]
+    pub communications_id: Option<String>,
     pub saved_volumes: Vec<SavedVolumeEntry>,
     pub cable_input_id: String,
 }
+
+pub type RenderRolesResult = (
+    Result<Option<String>, String>,
+    Result<Option<String>, String>,
+    Result<Option<String>, String>,
+);
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct VolumeRestoreOutcome {
@@ -560,8 +644,16 @@ pub fn save_recovery_state(state: &RecoveryState) -> Result<(), String> {
     save_recovery_state_to(&path, state)
 }
 
+pub fn has_pending_recovery_state_at(path: &std::path::Path) -> bool {
+    match std::fs::metadata(path) {
+        Ok(_) => true,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(_) => true,
+    }
+}
+
 pub fn has_pending_recovery_state() -> bool {
-    recovery_state_path().is_some_and(|path| path.exists())
+    recovery_state_path().is_some_and(|path| has_pending_recovery_state_at(&path))
 }
 
 pub fn clear_recovery_state() -> Result<(), String> {
@@ -658,16 +750,32 @@ pub fn recover_state_with<FR, FS, FV, FSS, FSM>(
     mut set_mute: FSM,
 ) -> RecoveryOutcome
 where
-    FR: FnOnce() -> (Result<Option<String>, String>, Result<Option<String>, String>),
+    FR: FnOnce() -> RenderRolesResult,
     FS: FnMut(&str, ERole) -> Result<(), String>,
     FV: Fn(&str) -> Result<(f32, bool), String>,
     FSS: FnMut(&str, f32) -> Result<(), String>,
     FSM: FnMut(&str, bool) -> Result<(), String>,
 {
-    let (cur_console, cur_multi) = get_roles();
+    let mut restored_volumes = 0usize;
+    let mut remaining_volumes: Vec<SavedVolumeEntry> = Vec::new();
+
+    // Restore endpoint volumes before default roles so Windows never switches back
+    // to a physical output while its hardware volume is still raised to 100%.
+    for entry in &state.saved_volumes {
+        let vol_out = restore_volume_entry_with(entry, &get_volume, &mut set_scalar, &mut set_mute);
+        if vol_out.restored {
+            restored_volumes += 1;
+        }
+        if let Some(rem) = vol_out.remaining {
+            remaining_volumes.push(rem);
+        }
+    }
+
+    let (cur_console, cur_multi, cur_comm) = get_roles();
     let mut restored_roles = false;
     let mut remaining_console: Option<String> = None;
     let mut remaining_multimedia: Option<String> = None;
+    let mut remaining_communications: Option<String> = None;
 
     if let Some(ref prev) = state.console_id {
         match cur_console.as_ref() {
@@ -700,28 +808,32 @@ where
             }
         }
     }
-
-    let mut restored_volumes = 0usize;
-    let mut remaining_volumes: Vec<SavedVolumeEntry> = Vec::new();
-
-    for entry in &state.saved_volumes {
-        let vol_out = restore_volume_entry_with(entry, &get_volume, &mut set_scalar, &mut set_mute);
-        if vol_out.restored {
-            restored_volumes += 1;
-        }
-        if let Some(rem) = vol_out.remaining {
-            remaining_volumes.push(rem);
+    if let Some(ref prev) = state.communications_id {
+        match cur_comm.as_ref() {
+            Ok(Some(cur)) if cur == state.cable_input_id.as_str() => {
+                if set_role(prev, eCommunications).is_ok() {
+                    restored_roles = true;
+                } else {
+                    remaining_communications = Some(prev.clone());
+                }
+            }
+            Ok(Some(_)) => {}
+            Ok(None) | Err(_) => {
+                remaining_communications = Some(prev.clone());
+            }
         }
     }
 
     let remaining = if remaining_console.is_some()
         || remaining_multimedia.is_some()
+        || remaining_communications.is_some()
         || !remaining_volumes.is_empty()
     {
         Some(RecoveryState {
             schema_version: RECOVERY_SCHEMA_VERSION,
             console_id: remaining_console,
             multimedia_id: remaining_multimedia,
+            communications_id: remaining_communications,
             saved_volumes: remaining_volumes,
             cable_input_id: state.cable_input_id.clone(),
         })
@@ -745,17 +857,15 @@ fn recover_from_path_with<FR, FS, FV, FSS, FSM>(
     set_mute: FSM,
 ) -> Option<String>
 where
-    FR: FnOnce() -> (Result<Option<String>, String>, Result<Option<String>, String>),
+    FR: FnOnce() -> RenderRolesResult,
     FS: FnMut(&str, ERole) -> Result<(), String>,
     FV: Fn(&str) -> Result<(f32, bool), String>,
     FSS: FnMut(&str, f32) -> Result<(), String>,
     FSM: FnMut(&str, bool) -> Result<(), String>,
 {
-    if !path.exists() {
-        return None;
-    }
     let raw_bytes = match std::fs::read(path) {
         Ok(b) => b,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return None,
         Err(e) => {
             return Some(format!(
                 "Cảnh báo: không đọc được tệp khôi phục {} ({e}).",
@@ -915,20 +1025,20 @@ unsafe fn query_default_render_role(
     }
 }
 
-pub fn get_default_render_roles() -> (Result<Option<String>, String>, Result<Option<String>, String>)
-{
+pub fn get_default_render_roles() -> RenderRolesResult {
     let _com = match ComScope::new() {
         Ok(c) => c,
-        Err(e) => return (Err(e.clone()), Err(e)),
+        Err(e) => return (Err(e.clone()), Err(e.clone()), Err(e)),
     };
     let enumerator = match create_device_enumerator() {
         Ok(en) => en,
-        Err(e) => return (Err(e.clone()), Err(e)),
+        Err(e) => return (Err(e.clone()), Err(e.clone()), Err(e)),
     };
     unsafe {
         let console = query_default_render_role(&enumerator, eConsole);
         let multimedia = query_default_render_role(&enumerator, eMultimedia);
-        (console, multimedia)
+        let communications = query_default_render_role(&enumerator, eCommunications);
+        (console, multimedia, communications)
     }
 }
 
@@ -995,6 +1105,7 @@ pub fn restore_default_render_roles(
 pub fn set_default_playback_device(device_id: &str) -> Result<(), String> {
     set_default_playback_device_for_role(device_id, eConsole)?;
     set_default_playback_device_for_role(device_id, eMultimedia)?;
+    set_default_playback_device_for_role(device_id, eCommunications)?;
     Ok(())
 }
 
@@ -1101,6 +1212,7 @@ mod tests {
             schema_version: RECOVERY_SCHEMA_VERSION,
             console_id: console_id.map(str::to_string),
             multimedia_id: multimedia_id.map(str::to_string),
+            communications_id: None,
             saved_volumes,
             cable_input_id: cable_input_id.to_string(),
         }
@@ -1130,7 +1242,7 @@ mod tests {
 
         let outcome = recover_state_with(
             &state,
-            || (Ok(Some("hp-id".into())), Ok(Some("hp-id".into()))),
+            || (Ok(Some("hp-id".into())), Ok(Some("hp-id".into())), Ok(None)),
             |id, role| {
                 restored_roles.borrow_mut().push((id.to_string(), role));
                 Ok(())
@@ -1168,7 +1280,7 @@ mod tests {
 
         let outcome = recover_state_with(
             &state,
-            || (Ok(Some("cable".into())), Ok(Some("cable".into()))),
+            || (Ok(Some("cable".into())), Ok(Some("cable".into())), Ok(None)),
             |_id, _role| Ok(()),
             |_id| {
                 reads.set(reads.get() + 1);
@@ -1205,7 +1317,7 @@ mod tests {
 
         let outcome = recover_state_with(
             &state,
-            || (Ok(Some("cable".into())), Ok(Some("hp-id".into()))),
+            || (Ok(Some("cable".into())), Ok(Some("hp-id".into())), Ok(None)),
             |_id, _role| Ok(()),
             |_id| Ok((1.0, true)),
             |id, vol| {
@@ -1231,7 +1343,7 @@ mod tests {
 
         let outcome_err = recover_state_with(
             &state,
-            || (Err("COM failure".into()), Ok(None)),
+            || (Err("COM failure".into()), Ok(None), Ok(None)),
             |_id, _role| panic!("must not set role when query fails or returns None"),
             |_id| Ok((1.0, false)),
             |_id, _vol| Ok(()),
@@ -1244,7 +1356,7 @@ mod tests {
 
         let outcome_missing = recover_state_with(
             &state,
-            || (Ok(None), Ok(Some("other-device".into()))),
+            || (Ok(None), Ok(Some("other-device".into())), Ok(None)),
             |_id, _role| panic!("must not set role when missing or user-switched"),
             |_id| Ok((1.0, false)),
             |_id, _vol| Ok(()),
@@ -1281,7 +1393,7 @@ mod tests {
 
         let outcome = recover_state_with(
             &state,
-            || (Ok(Some("cable-in".into())), Ok(Some("cable-in".into()))),
+            || (Ok(Some("cable-in".into())), Ok(Some("cable-in".into())), Ok(None)),
             |id, role| {
                 if role == eConsole && id == "hp-console" {
                     Ok(())
@@ -1343,7 +1455,7 @@ mod tests {
 
         let outcome = recover_state_with(
             &state,
-            || (Ok(Some("cable-in".into())), Ok(Some("cable-in".into()))),
+            || (Ok(Some("cable-in".into())), Ok(Some("cable-in".into())), Ok(None)),
             |_id, _role| Ok(()),
             |_id| Ok((1.0, false)),
             |_id, _vol| Ok(()),
@@ -1408,7 +1520,7 @@ mod tests {
 
         let outcome = recover_state_with(
             &state,
-            || (Ok(Some("usb-dac".into())), Ok(Some("cable".into()))),
+            || (Ok(Some("usb-dac".into())), Ok(Some("cable".into())), Ok(None)),
             |id, role| {
                 restored.borrow_mut().push((id.to_string(), role));
                 Ok(())
@@ -1458,7 +1570,7 @@ mod tests {
 
         let msg = recover_from_path_with(
             &path,
-            || (Ok(None), Ok(None)),
+            || (Ok(None), Ok(None), Ok(None)),
             |_id, _role| Ok(()),
             |_id| Ok((1.0, false)),
             |_id, _vol| Ok(()),
@@ -1497,7 +1609,7 @@ mod tests {
 
         let msg = recover_from_path_with(
             &path,
-            || (Ok(None), Ok(None)),
+            || (Ok(None), Ok(None), Ok(None)),
             |_id, _role| Ok(()),
             |_id| Ok((1.0, false)),
             |_id, _vol| Ok(()),
@@ -1567,6 +1679,7 @@ mod tests {
             schema_version: RECOVERY_SCHEMA_VERSION,
             console_id: Some("old-hp".to_string()),
             multimedia_id: None,
+            communications_id: None,
             saved_volumes: Vec::new(),
             cable_input_id: "cable-in".to_string(),
         };
@@ -1581,7 +1694,7 @@ mod tests {
 
         let msg_locked = recover_from_path_with(
             &path,
-            || (Ok(Some("cable-in".to_string())), Ok(None)),
+            || (Ok(Some("cable-in".to_string())), Ok(None), Ok(None)),
             |_id, _role| Ok(()),
             |_id| Ok((1.0, false)),
             |_id, _vol| Ok(()),
@@ -1599,7 +1712,7 @@ mod tests {
 
         let msg_unlocked = recover_from_path_with(
             &path,
-            || (Ok(Some("old-hp".to_string())), Ok(None)),
+            || (Ok(Some("old-hp".to_string())), Ok(None), Ok(None)),
             |_id, _role| Ok(()),
             |_id| Ok((1.0, false)),
             |_id, _vol| Ok(()),
@@ -1622,7 +1735,7 @@ mod tests {
         for _ in 0..3 {
             let msg = recover_from_path_with(
                 &path,
-                || (Ok(None), Ok(None)),
+                || (Ok(None), Ok(None), Ok(None)),
                 |_id, _role| Ok(()),
                 |_id| Ok((1.0, false)),
                 |_id, _vol| Ok(()),
@@ -1644,5 +1757,205 @@ mod tests {
         assert_eq!(std::fs::read(bak_files[0].path()).unwrap(), raw);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_decode_utf16le_lossy_unaligned_and_apo_match() {
+        let mut raw = vec![0xAAu8]; // force odd alignment offset
+        for ch in "Nahimic APO".encode_utf16() {
+            raw.extend_from_slice(&ch.to_le_bytes());
+        }
+        raw.push(0x00); // odd trailing byte must not panic or read UB
+        let decoded = decode_utf16le_lossy(&raw[1..]);
+        assert_eq!(decoded, "Nahimic APO");
+        assert_eq!(match_apo_name(&decoded), Some("Nahimic"));
+        assert_eq!(match_apo_name("Realtek Audio"), None);
+    }
+
+    #[test]
+    fn test_has_pending_recovery_state_at_fail_closed() {
+        let dir = unique_test_dir("pending_state");
+        std::fs::create_dir_all(&dir).unwrap();
+        let missing = dir.join("recovery_state.json");
+        assert!(!has_pending_recovery_state_at(&missing));
+
+        std::fs::write(&missing, "{}").unwrap();
+        assert!(has_pending_recovery_state_at(&missing));
+
+        // Invalid path containing NUL fails metadata with InvalidInput -> must fail closed (true).
+        let bad = std::path::Path::new("bad\0path");
+        assert!(has_pending_recovery_state_at(bad));
+        let warning = recover_from_path_with(
+            bad, || unreachable!(), |_, _| unreachable!(), |_| unreachable!(),
+            |_, _| unreachable!(), |_, _| unreachable!(),
+        );
+        assert!(warning.unwrap().contains("không đọc được"));
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn test_find_cable_endpoint_prefers_standard_over_16ch() {
+        let mk_dev = |id: &str, name: &str| AudioDeviceInfo {
+            id: id.into(),
+            name: name.into(),
+            is_default: false,
+            is_virtual_cable: true,
+            is_wired_headphone: false,
+            detected_apo: None,
+        };
+
+        let render = vec![
+            mk_dev("id-16ch", "CABLE In 16ch (VB-Audio Virtual Cable)"),
+            mk_dev("id-std", "CABLE Input (VB-Audio Virtual Cable)"),
+        ];
+        assert_eq!(
+            find_cable_endpoint_id(&render, "cable input").as_deref(),
+            Some("id-std")
+        );
+
+        let only_16ch = vec![mk_dev("id-16ch", "CABLE In 16ch (VB-Audio Virtual Cable)")];
+        assert_eq!(
+            find_cable_endpoint_id(&only_16ch, "cable input").as_deref(),
+            Some("id-16ch")
+        );
+
+        let capture = vec![
+            mk_dev("id-other", "Voicemeeter Out B1 (VB-Audio Voicemeeter VAIO)"),
+            mk_dev("id-out", "CABLE Output (VB-Audio Virtual Cable)"),
+        ];
+        assert_eq!(
+            find_cable_endpoint_id(&capture, "cable output").as_deref(),
+            Some("id-out")
+        );
+    }
+
+    #[test]
+    fn test_recovery_restores_volumes_before_roles() {
+        let state = mk_state(
+            Some("hp-id"),
+            Some("hp-id"),
+            vec![vol_entry("hp-id", 0.4, false, Some(1.0), None)],
+            "cable-in",
+        );
+        let order = RefCell::new(Vec::<&str>::new());
+        let outcome = recover_state_with(
+            &state,
+            || (Ok(Some("cable-in".into())), Ok(Some("cable-in".into())), Ok(None)),
+            |_id, _role| {
+                order.borrow_mut().push("role");
+                Ok(())
+            },
+            |_id| Ok((1.0, false)),
+            |_id, _vol| {
+                order.borrow_mut().push("vol");
+                Ok(())
+            },
+            |_id, _mute| Ok(()),
+        );
+        assert!(outcome.restored_roles);
+        assert_eq!(outcome.restored_volumes, 1);
+        assert_eq!(*order.borrow(), vec!["vol", "role", "role"]);
+    }
+
+    #[test]
+    fn test_recovery_restores_communications_role_and_backward_compat() {
+        // Older v2 JSON without communications_id must deserialize cleanly as None.
+        let v2_without_comm = r#"{
+            "schema_version": 2,
+            "console_id": "hp-1",
+            "multimedia_id": "hp-1",
+            "saved_volumes": [],
+            "cable_input_id": "cable-in"
+        }"#;
+        let parsed: RecoveryState =
+            serde_json::from_str(v2_without_comm).expect("v2 without communications_id");
+        assert_eq!(parsed.communications_id, None);
+
+        // Restore eCommunications only when still pointing at cable_input_id (after volume restore).
+        let state = RecoveryState {
+            schema_version: RECOVERY_SCHEMA_VERSION,
+            console_id: Some("hp-c".into()),
+            multimedia_id: Some("hp-m".into()),
+            communications_id: Some("hp-comm".into()),
+            saved_volumes: vec![vol_entry("hp-c", 0.5, false, Some(1.0), None)],
+            cable_input_id: "cable-in".into(),
+        };
+        let events = RefCell::new(Vec::new());
+        let outcome = recover_state_with(
+            &state,
+            || {
+                (
+                    Ok(Some("hp-c".into())),
+                    Ok(Some("hp-m".into())),
+                    Ok(Some("cable-in".into())),
+                )
+            },
+            |id, role| {
+                events.borrow_mut().push((id.to_string(), role));
+                Ok(())
+            },
+            |_id| Ok((1.0, false)),
+            |id, _v| {
+                events.borrow_mut().push((format!("vol:{id}"), eConsole));
+                Ok(())
+            },
+            |_id, _m| Ok(()),
+        );
+        assert!(outcome.restored_roles);
+        assert_eq!(outcome.restored_volumes, 1);
+        assert_eq!(outcome.remaining, None);
+        assert_eq!(
+            *events.borrow(),
+            vec![
+                ("vol:hp-c".to_string(), eConsole),
+                ("hp-comm".to_string(), eCommunications),
+            ]
+        );
+
+        // Retain communications_id on setter failure or query error; drop on user switch.
+        let comm_only = RecoveryState {
+            schema_version: RECOVERY_SCHEMA_VERSION,
+            console_id: None,
+            multimedia_id: None,
+            communications_id: Some("hp-comm".into()),
+            saved_volumes: Vec::new(),
+            cable_input_id: "cable-in".into(),
+        };
+        let fail_out = recover_state_with(
+            &comm_only,
+            || (Ok(None), Ok(None), Ok(Some("cable-in".into()))),
+            |_id, _role| Err("busy".into()),
+            |_id| Ok((1.0, false)),
+            |_id, _v| Ok(()),
+            |_id, _m| Ok(()),
+        );
+        assert_eq!(
+            fail_out.remaining.and_then(|r| r.communications_id),
+            Some("hp-comm".into())
+        );
+
+        let err_out = recover_state_with(
+            &comm_only,
+            || (Ok(None), Ok(None), Err("COM error".into())),
+            |_id, _role| panic!("must not set role on query error"),
+            |_id| Ok((1.0, false)),
+            |_id, _v| Ok(()),
+            |_id, _m| Ok(()),
+        );
+        assert_eq!(
+            err_out.remaining.and_then(|r| r.communications_id),
+            Some("hp-comm".into())
+        );
+
+        let switched_out = recover_state_with(
+            &comm_only,
+            || (Ok(None), Ok(None), Ok(Some("user-headset".into()))),
+            |_id, _role| panic!("must preserve user-switched communications device"),
+            |_id| Ok((1.0, false)),
+            |_id, _v| Ok(()),
+            |_id, _m| Ok(()),
+        );
+        assert_eq!(switched_out.remaining, None);
     }
 }

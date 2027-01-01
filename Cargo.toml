@@ -1,6 +1,6 @@
 [package]
 name = "pure-audio"
-version = "1.1.0"
+version = "1.2.0"
 edition = "2021"
 description = "1-click system-wide 64-bit DSP and WASAPI Exclusive audio optimizer for wired headphones"
 
@@ -30,6 +30,7 @@ serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.15"
 rand = { version = "0.8", features = ["small_rng"] }
+symphonia = { version = "0.5", features = ["all"] }
 
 [profile.release]
 opt-level = 3

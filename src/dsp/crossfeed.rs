@@ -69,7 +69,13 @@ impl Bs2bCrossfeed {
     }
 
     #[inline]
-    pub fn process_sample(&mut self, l: f64, r: f64) -> (f64, f64) {
+    pub fn process_sample(&mut self, mut l: f64, mut r: f64) -> (f64, f64) {
+        if !l.is_finite() {
+            l = 0.0;
+        }
+        if !r.is_finite() {
+            r = 0.0;
+        }
         // Direct high-shelved paths
         let hi_l = self.a0_hi * l + self.a1_hi * self.x1_hi_l + self.b1_hi * self.z1_hi_l;
         self.x1_hi_l = l;
@@ -138,5 +144,26 @@ mod tests {
                 "freq={freq} Hz: mono waveform/phase error {max_phase_diff:.3e}"
             );
         }
+    }
+
+    #[test]
+    fn test_crossfeed_nan_inf_recovery() {
+        let mut cf = Bs2bCrossfeed::new(48000.0, 700.0, 4.5);
+        for &(l, r) in &[
+            (f64::NAN, 0.5),
+            (0.5, f64::NAN),
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (f64::NAN, f64::NAN),
+        ] {
+            let (ol, or) = cf.process_sample(l, r);
+            assert!(ol.is_finite() && or.is_finite(), "Non-finite output for ({l}, {r}): ({ol}, {or})");
+        }
+        let mut last = 0.0_f64;
+        for _ in 0..4000 {
+            let (ol, or) = cf.process_sample(0.5, 0.5);
+            assert!(ol.is_finite() && or.is_finite());
+            last = ol;
+        }
+        assert!((last - 0.5).abs() < 1e-3, "Crossfeed failed to recover: last={last}");
     }
 }

@@ -165,7 +165,13 @@ impl TruePeakLimiter {
     }
 
     #[inline]
-    pub fn process_sample_with_bypass(&mut self, l: f64, r: f64, enabled: bool) -> (f64, f64) {
+    pub fn process_sample_with_bypass(&mut self, mut l: f64, mut r: f64, enabled: bool) -> (f64, f64) {
+        if !l.is_finite() {
+            l = 0.0;
+        }
+        if !r.is_finite() {
+            r = 0.0;
+        }
         self.hist_l[self.hist_idx] = l;
         self.hist_r[self.hist_idx] = r;
         self.hist_idx += 1;
@@ -503,5 +509,26 @@ mod tests {
         assert_eq!(peaks[0].0, impulse_at + delay_len);
         assert!((peaks[0].1 - 0.5).abs() < 1e-12);
         assert!((peaks[0].2 - 0.5).abs() < 1e-12);
+    }
+
+    #[test]
+    fn test_limiter_nan_inf_finite_output() {
+        let mut lim = TruePeakLimiter::new(48000.0, -0.3);
+        let inputs = [
+            (0.5, -0.5),
+            (f64::NAN, 0.2),
+            (0.2, f64::NAN),
+            (f64::INFINITY, f64::NEG_INFINITY),
+            (f64::NEG_INFINITY, f64::INFINITY),
+            (0.3, -0.3),
+        ];
+        for i in 0..512 {
+            let (l, r) = if i < inputs.len() { inputs[i] } else { (0.1, -0.1) };
+            let (ol, or) = lim.process_sample_with_bypass(l, r, true);
+            assert!(
+                ol.is_finite() && or.is_finite(),
+                "Non-finite limiter output at sample {i}: ({ol}, {or})"
+            );
+        }
     }
 }
