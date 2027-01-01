@@ -43,9 +43,53 @@ pub struct DspSettings {
     pub use_autoeq: bool,
     #[serde(default)]
     pub preset: EqPreset,
+    #[serde(deserialize_with = "deserialize_preamp")]
     pub preamp_db: f64,
+    #[serde(default, deserialize_with = "deserialize_eq_bands")]
     pub custom_bands: Vec<EqBand>,
     pub custom_profile_name: Option<String>,
+}
+
+fn sanitize_preamp(db: f64) -> f64 {
+    if db.is_finite() { db.clamp(-24.0, 6.0) } else { 0.0 }
+}
+
+fn deserialize_preamp<'de, D: serde::Deserializer<'de>>(deserializer: D) -> Result<f64, D::Error> {
+    f64::deserialize(deserializer).map(sanitize_preamp)
+}
+
+fn deserialize_eq_bands<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<EqBand>, D::Error> {
+    let raw = Vec::<EqBand>::deserialize(deserializer)?;
+    Ok(raw
+        .into_iter()
+        .filter(|b| b.freq_hz.is_finite() && b.freq_hz > 5.0)
+        .map(|b| b.normalized())
+        .filter(|b| b.gain_db.abs() > 1e-6)
+        .collect())
+}
+
+/// Computes the number of input frames to pull from the ring buffer so that
+/// `deficit_out` output frames can be satisfied without starving an FFT resampler chunk.
+/// Used identically by both Tab 1 (`wasapi_engine.rs`) and Mode D2 (`player/engine.rs`).
+pub fn compute_pull_frames(
+    deficit_out: usize,
+    ratio: f64,
+    resampler_need: usize,
+    max_in_frames: usize,
+) -> usize {
+    let by_ratio = if ratio.is_finite() && ratio > 0.0 {
+        ((deficit_out as f64) * ratio).ceil().max(16.0) as usize
+    } else {
+        deficit_out.max(16)
+    };
+    let desired = if resampler_need > 0 {
+        by_ratio.max(resampler_need)
+    } else {
+        by_ratio
+    };
+    desired.min(max_in_frames)
 }
 
 impl Default for DspSettings {
@@ -74,7 +118,7 @@ impl Default for DspSettings {
 impl DspSettings {
     pub fn active_preamp_db(&self) -> f64 {
         if self.use_autoeq && !self.custom_bands.is_empty() {
-            self.preamp_db
+            sanitize_preamp(self.preamp_db)
         } else {
             0.0
         }
@@ -284,7 +328,9 @@ pub struct DspPipeline {
     limiter_latency_active: bool,
     dither_enabled: bool,
     active_bands: Vec<EqBand>,
-    preamp_lin: f64,
+    target_preamp_lin: f64,
+    current_preamp_lin: f64,
+    preamp_smooth_coeff: f64,
     target_volume_lin: f64,
     current_volume_lin: f64,
     target_boost_lin: f64,
@@ -303,10 +349,18 @@ pub struct DspPipeline {
     resamp_r: Vec<f64>,
     dry_resamp_l: Vec<f64>,
     dry_resamp_r: Vec<f64>,
+    flush_l: Vec<f64>,
+    flush_r: Vec<f64>,
+    flush_dry_l: Vec<f64>,
+    flush_dry_r: Vec<f64>,
+    total_in_frames: u64,
+    total_out_frames: u64,
 }
 
 impl DspPipeline {
-    pub fn new(capture_rate: u32, output_rate: u32, initial: &DspSettings) -> Self {
+    pub fn try_new(capture_rate: u32, output_rate: u32, initial: &DspSettings) -> Result<Self, String> {
+        let resampler = StereoResampler::try_new(capture_rate, output_rate)?;
+        let dry_resampler = StereoResampler::try_new(capture_rate, output_rate)?;
         let effective_bands = if initial.fir_eq_enabled {
             initial.active_combined_bands()
         } else {
@@ -322,10 +376,11 @@ impl DspPipeline {
             initial.ab_bypass,
             initial.fir_eq_enabled,
             &effective_bands,
+            effective_preamp_db,
             capture_rate as f64,
         );
         let ab_mix = if initial.ab_bypass { 1.0 } else { 0.0 };
-        Self {
+        Ok(Self {
             capture_rate,
             output_rate,
             fir_active: FirConvolver::new(&effective_bands, capture_rate as f64),
@@ -338,8 +393,8 @@ impl DspPipeline {
             dry_delay_pos: 0,
             crossfeed: Bs2bCrossfeed::new(output_rate as f64, 700.0, 4.5),
             limiter: TruePeakLimiter::new(output_rate as f64, -0.3),
-            resampler: StereoResampler::new(capture_rate, output_rate),
-            dry_resampler: StereoResampler::new(capture_rate, output_rate),
+            resampler,
+            dry_resampler,
             spectrum: SpectrumAnalyzer::new(output_rate as f64),
             spectrum_bins: [0.0_f32; SPECTRUM_BINS],
             rng: SmallRng::seed_from_u64(0x5EED_2026_CAFE_BABE),
@@ -351,7 +406,9 @@ impl DspPipeline {
             limiter_latency_active: initial.limiter_enabled,
             dither_enabled: initial.dither_enabled,
             active_bands: effective_bands,
-            preamp_lin: 10.0_f64.powf(effective_preamp_db / 20.0),
+            target_preamp_lin: 10.0_f64.powf(effective_preamp_db / 20.0),
+            current_preamp_lin: 10.0_f64.powf(effective_preamp_db / 20.0),
+            preamp_smooth_coeff: (-1.0 / ((capture_rate.max(1) as f64) * 0.015)).exp(),
             target_volume_lin: Self::percent_to_linear(initial.volume_percent),
             current_volume_lin: Self::percent_to_linear(initial.volume_percent),
             target_boost_lin: Self::boost_db_to_linear(initial.gain_boost_db),
@@ -369,23 +426,47 @@ impl DspPipeline {
             resamp_r: Vec::with_capacity(8192),
             dry_resamp_l: Vec::with_capacity(8192),
             dry_resamp_r: Vec::with_capacity(8192),
-        }
+            flush_l: Vec::with_capacity(16384),
+            flush_r: Vec::with_capacity(16384),
+            flush_dry_l: Vec::with_capacity(16384),
+            flush_dry_r: Vec::with_capacity(16384),
+            total_in_frames: 0,
+            total_out_frames: 0,
+        })
+    }
+
+    pub fn new(capture_rate: u32, output_rate: u32, initial: &DspSettings) -> Self {
+        Self::try_new(capture_rate, output_rate, initial)
+            .expect("Failed to initialize DspPipeline")
+    }
+
+    /// Fallible fixed-latency constructor that rejects unsafe SRC ratios before allocating.
+    pub fn try_new_fixed_latency(
+        capture_rate: u32,
+        output_rate: u32,
+        initial: &DspSettings,
+    ) -> Result<Self, String> {
+        let mut pipe = Self::try_new(capture_rate, output_rate, initial)?;
+        pipe.fir_latency_active = true;
+        pipe.limiter_latency_active = true;
+        Ok(pipe)
     }
 
     /// Creates a pipeline with both FIR and limiter delay lines permanently latched active so
     /// interactive toggling never changes latency, duplicates impulses, or inserts silence gaps.
+    #[allow(dead_code)]
     pub fn new_fixed_latency(capture_rate: u32, output_rate: u32, initial: &DspSettings) -> Self {
-        let mut pipe = Self::new(capture_rate, output_rate, initial);
-        pipe.fir_latency_active = true;
-        pipe.limiter_latency_active = true;
-        pipe
+        Self::try_new_fixed_latency(capture_rate, output_rate, initial)
+            .expect("Failed to initialize fixed-latency DspPipeline")
     }
 
     #[allow(dead_code)]
     pub fn latency_samples(&self) -> usize {
-        let fir_out_delay = if self.fir_latency_active {
+        let fir_out_delay = if self.fir_latency_active && self.capture_rate > 0 {
             ((FIR_DELAY_SAMPLES as f64) * (self.output_rate as f64) / (self.capture_rate as f64))
                 .round() as usize
+        } else if self.fir_latency_active {
+            FIR_DELAY_SAMPLES
         } else {
             0
         };
@@ -398,16 +479,69 @@ impl DspPipeline {
         fir_out_delay + resamp_delay + lim_delay
     }
 
+    pub fn resampler_error_count(&self) -> u64 {
+        self.resampler
+            .error_count()
+            .saturating_add(self.dry_resampler.error_count())
+    }
+
+    pub fn resampler_input_frames_needed(&self) -> usize {
+        self.resampler.input_frames_needed()
+    }
+
+    /// Clears all internal DSP delay lines, filter states, resampler buffers, and frame counters
+    /// (used when seeking in Direct DSP mode so no stale pre-seek tail leaks into post-seek audio).
+    pub fn reset_state(&mut self) {
+        self.fir_active.reset_state();
+        self.fir_prev.reset_state();
+        self.xfade_warmup = 0;
+        self.xfade_remaining = 0;
+        self.dry_delay_l.fill(0.0);
+        self.dry_delay_r.fill(0.0);
+        self.dry_delay_pos = 0;
+        self.crossfeed.reset();
+        self.limiter.reset();
+        self.resampler.reset();
+        self.dry_resampler.reset();
+        self.spectrum = SpectrumAnalyzer::new(self.output_rate as f64);
+        self.spectrum_bins.fill(0.0);
+        self.current_preamp_lin = self.target_preamp_lin;
+        self.current_volume_lin = self.target_volume_lin;
+        self.current_boost_lin = self.target_boost_lin;
+        self.current_ab_gain_lin = self.target_ab_gain_lin;
+        self.ab_mix = self.target_ab_mix;
+        self.buf_l.clear();
+        self.buf_r.clear();
+        self.dry_buf_l.clear();
+        self.dry_buf_r.clear();
+        self.resamp_l.clear();
+        self.resamp_r.clear();
+        self.dry_resamp_l.clear();
+        self.dry_resamp_r.clear();
+        self.flush_l.clear();
+        self.flush_r.clear();
+        self.flush_dry_l.clear();
+        self.flush_dry_r.clear();
+        self.total_in_frames = 0;
+        self.total_out_frames = 0;
+    }
+
     #[inline]
     fn compute_ab_gain_lin(
         ab_bypass: bool,
         fir_enabled: bool,
         bands: &[EqBand],
+        preamp_db: f64,
         sample_rate: f64,
     ) -> f64 {
         if ab_bypass && fir_enabled && !bands.is_empty() {
             let auto_db = estimate_auto_gain_db(bands, sample_rate);
-            10.0_f64.powf(auto_db / 20.0)
+            let safe_preamp = if preamp_db.is_finite() {
+                preamp_db
+            } else {
+                0.0
+            };
+            10.0_f64.powf((auto_db + safe_preamp) / 20.0)
         } else {
             1.0
         }
@@ -415,6 +549,9 @@ impl DspPipeline {
 
     #[inline]
     pub fn percent_to_linear(percent: f32) -> f64 {
+        if !percent.is_finite() {
+            return 0.0;
+        }
         let p = (percent / 100.0).clamp(0.0, 1.0) as f64;
         if p <= 0.001 {
             0.0
@@ -427,6 +564,9 @@ impl DspPipeline {
 
     #[inline]
     pub fn boost_db_to_linear(boost_db: f32) -> f64 {
+        if !boost_db.is_finite() {
+            return 1.0;
+        }
         let clamped = (boost_db as f64).clamp(0.0, 12.0);
         10.0_f64.powf(clamped / 20.0)
     }
@@ -453,7 +593,7 @@ impl DspPipeline {
         } else {
             0.0
         };
-        self.preamp_lin = 10.0_f64.powf(effective_preamp_db / 20.0);
+        self.target_preamp_lin = 10.0_f64.powf(effective_preamp_db / 20.0);
 
         let effective_bands = if self.fir_enabled {
             settings.active_combined_bands()
@@ -507,6 +647,8 @@ impl DspPipeline {
                     &self.dry_delay_r,
                     self.dry_delay_pos,
                 );
+                // dry_delay holds un-preamped samples, so match newly pushed identity inputs immediately.
+                self.current_preamp_lin = self.target_preamp_lin;
                 self.xfade_warmup = 0;
             } else {
                 self.xfade_warmup = FIR_DELAY_SAMPLES;
@@ -519,95 +661,66 @@ impl DspPipeline {
             self.ab_bypass,
             self.fir_enabled,
             &self.active_bands,
+            effective_preamp_db,
             self.capture_rate as f64,
         );
     }
 
-    /// Processes stereo `f32` interleaved frames captured from Windows into stereo `f64` frames
-    /// at `output_rate`. Results are returned as slices `(&[f64], &[f64])` ready for quantization.
-    pub fn process_frames<'a>(
+    #[inline]
+    fn push_input_sample(&mut self, raw_l: f64, raw_r: f64) {
+        // Advance the pre-allocated stereo dry delay ring every sample so A/B bypass
+        // toggles stay warm and exactly time-aligned with the FIR path.
+        let delayed_l = self.dry_delay_l[self.dry_delay_pos];
+        let delayed_r = self.dry_delay_r[self.dry_delay_pos];
+        self.dry_delay_l[self.dry_delay_pos] = raw_l;
+        self.dry_delay_r[self.dry_delay_pos] = raw_r;
+        self.dry_delay_pos += 1;
+        if self.dry_delay_pos == FIR_DELAY_SAMPLES {
+            self.dry_delay_pos = 0;
+        }
+
+        if self.fir_latency_active {
+            self.dry_buf_l.push(delayed_l);
+            self.dry_buf_r.push(delayed_r);
+        } else {
+            self.dry_buf_l.push(raw_l);
+            self.dry_buf_r.push(raw_r);
+        }
+
+        // Keep the FIR pipeline running continuously even during A/B bypass so returning
+        // to processed audio is instantaneous, phase-aligned, and dropout-free.
+        self.current_preamp_lin = self.preamp_smooth_coeff * self.current_preamp_lin
+            + (1.0 - self.preamp_smooth_coeff) * self.target_preamp_lin;
+        let mut l = raw_l * self.current_preamp_lin;
+        let mut r = raw_r * self.current_preamp_lin;
+
+        if self.fir_latency_active {
+            if self.xfade_warmup > 0 {
+                // Fill fir_active's 4096-sample FIR pipeline while outputting 100% fir_prev.
+                let (prev_l, prev_r) = self.fir_prev.process_sample(l, r);
+                let _ = self.fir_active.process_sample(l, r);
+                l = prev_l;
+                r = prev_r;
+                self.xfade_warmup -= 1;
+            } else if self.xfade_remaining > 0 {
+                let (act_l, act_r) = self.fir_active.process_sample(l, r);
+                let (prev_l, prev_r) = self.fir_prev.process_sample(l, r);
+                let t = 1.0 - (self.xfade_remaining as f64) / (self.xfade_total as f64);
+                l = prev_l * (1.0 - t) + act_l * t;
+                r = prev_r * (1.0 - t) + act_r * t;
+                self.xfade_remaining -= 1;
+            } else {
+                (l, r) = self.fir_active.process_sample(l, r);
+            }
+        }
+        self.buf_l.push(l);
+        self.buf_r.push(r);
+    }
+
+    fn run_post_resampler<'a>(
         &'a mut self,
-        interleaved_in: &[f32],
         telemetry: &AudioTelemetry,
     ) -> (&'a [f64], &'a [f64]) {
-        self.buf_l.clear();
-        self.buf_r.clear();
-        self.dry_buf_l.clear();
-        self.dry_buf_r.clear();
-
-        let align_dry_to_fir = self.fir_latency_active;
-
-        for pair in interleaved_in.as_chunks::<2>().0 {
-            let raw_l = pair[0] as f64;
-            let raw_r = pair[1] as f64;
-
-            // Advance the pre-allocated stereo dry delay ring every sample so A/B bypass
-            // toggles stay warm and exactly time-aligned with the FIR path.
-            let delayed_l = self.dry_delay_l[self.dry_delay_pos];
-            let delayed_r = self.dry_delay_r[self.dry_delay_pos];
-            self.dry_delay_l[self.dry_delay_pos] = raw_l;
-            self.dry_delay_r[self.dry_delay_pos] = raw_r;
-            self.dry_delay_pos += 1;
-            if self.dry_delay_pos == FIR_DELAY_SAMPLES {
-                self.dry_delay_pos = 0;
-            }
-
-            if align_dry_to_fir {
-                self.dry_buf_l.push(delayed_l);
-                self.dry_buf_r.push(delayed_r);
-            } else {
-                self.dry_buf_l.push(raw_l);
-                self.dry_buf_r.push(raw_r);
-            }
-
-            // Keep the FIR pipeline running continuously even during A/B bypass so returning
-            // to processed audio is instantaneous, phase-aligned, and dropout-free.
-            let mut l = raw_l * self.preamp_lin;
-            let mut r = raw_r * self.preamp_lin;
-
-            if self.fir_latency_active {
-                if self.xfade_warmup > 0 {
-                    // Fill fir_active's 4096-sample FIR pipeline while outputting 100% fir_prev.
-                    let (prev_l, prev_r) = self.fir_prev.process_sample(l, r);
-                    let _ = self.fir_active.process_sample(l, r);
-                    l = prev_l;
-                    r = prev_r;
-                    self.xfade_warmup -= 1;
-                } else if self.xfade_remaining > 0 {
-                    let (act_l, act_r) = self.fir_active.process_sample(l, r);
-                    let (prev_l, prev_r) = self.fir_prev.process_sample(l, r);
-                    let t = 1.0 - (self.xfade_remaining as f64) / (self.xfade_total as f64);
-                    l = prev_l * (1.0 - t) + act_l * t;
-                    r = prev_r * (1.0 - t) + act_r * t;
-                    self.xfade_remaining -= 1;
-                } else {
-                    (l, r) = self.fir_active.process_sample(l, r);
-                }
-            }
-            self.buf_l.push(l);
-            self.buf_r.push(r);
-        }
-
-        if self.resampler.is_passthrough() {
-            self.resamp_l.clear();
-            self.resamp_r.clear();
-            self.resamp_l.extend_from_slice(&self.buf_l);
-            self.resamp_r.extend_from_slice(&self.buf_r);
-            self.dry_resamp_l.clear();
-            self.dry_resamp_r.clear();
-            self.dry_resamp_l.extend_from_slice(&self.dry_buf_l);
-            self.dry_resamp_r.extend_from_slice(&self.dry_buf_r);
-        } else {
-            self.resampler
-                .process_stereo(&self.buf_l, &self.buf_r, &mut self.resamp_l, &mut self.resamp_r);
-            self.dry_resampler.process_stereo(
-                &self.dry_buf_l,
-                &self.dry_buf_r,
-                &mut self.dry_resamp_l,
-                &mut self.dry_resamp_r,
-            );
-        }
-
         let mut peak_l = 0.0_f64;
         let mut peak_r = 0.0_f64;
         let mut sum_sq_l = 0.0_f64;
@@ -658,19 +771,196 @@ impl DspPipeline {
         }
 
         if out_frames > 0 {
+            self.total_out_frames = self.total_out_frames.saturating_add(out_frames as u64);
             let inv = 1.0 / (out_frames as f64);
             let rms_l = (sum_sq_l * inv).sqrt() as f32;
             let rms_r = (sum_sq_r * inv).sqrt() as f32;
             telemetry.update(peak_l as f32, peak_r as f32, rms_l, rms_r);
-            if self
-                .spectrum
-                .push_stereo(&self.resamp_l, &self.resamp_r, &mut self.spectrum_bins)
-            {
+            if self.spectrum.push_stereo(
+                &self.resamp_l[..out_frames],
+                &self.resamp_r[..out_frames],
+                &mut self.spectrum_bins,
+            ) {
                 telemetry.update_spectrum(&self.spectrum_bins);
             }
         }
 
-        (&self.resamp_l, &self.resamp_r)
+        (&self.resamp_l[..out_frames], &self.resamp_r[..out_frames])
+    }
+
+    fn run_resampler_and_post<'a>(
+        &'a mut self,
+        telemetry: &AudioTelemetry,
+    ) -> (&'a [f64], &'a [f64]) {
+        if self.resampler.is_passthrough() {
+            self.resamp_l.clear();
+            self.resamp_r.clear();
+            self.resamp_l.extend_from_slice(&self.buf_l);
+            self.resamp_r.extend_from_slice(&self.buf_r);
+            self.dry_resamp_l.clear();
+            self.dry_resamp_r.clear();
+            self.dry_resamp_l.extend_from_slice(&self.dry_buf_l);
+            self.dry_resamp_r.extend_from_slice(&self.dry_buf_r);
+        } else {
+            self.resampler
+                .process_stereo(&self.buf_l, &self.buf_r, &mut self.resamp_l, &mut self.resamp_r);
+            self.dry_resampler.process_stereo(
+                &self.dry_buf_l,
+                &self.dry_buf_r,
+                &mut self.dry_resamp_l,
+                &mut self.dry_resamp_r,
+            );
+        }
+
+        self.run_post_resampler(telemetry)
+    }
+
+    /// Processes stereo `f32` interleaved frames captured from Windows into stereo `f64` frames
+    /// at `output_rate`. Results are returned as slices `(&[f64], &[f64])` ready for quantization.
+    pub fn process_frames<'a>(
+        &'a mut self,
+        interleaved_in: &[f32],
+        telemetry: &AudioTelemetry,
+    ) -> (&'a [f64], &'a [f64]) {
+        self.buf_l.clear();
+        self.buf_r.clear();
+        self.dry_buf_l.clear();
+        self.dry_buf_r.clear();
+
+        let pairs = interleaved_in.as_chunks::<2>().0;
+        self.total_in_frames = self.total_in_frames.saturating_add(pairs.len() as u64);
+        for pair in pairs {
+            self.push_input_sample(pair[0] as f64, pair[1] as f64);
+        }
+
+        self.run_resampler_and_post(telemetry)
+    }
+
+    /// Processes native stereo `f64` frames directly without `f64 -> f32 -> f64` precision loss.
+    /// Pre-allocated scratch buffers ensure zero heap allocations in steady state.
+    pub fn process_frames_f64<'a>(
+        &'a mut self,
+        in_l: &[f64],
+        in_r: &[f64],
+        telemetry: &AudioTelemetry,
+    ) -> (&'a [f64], &'a [f64]) {
+        self.buf_l.clear();
+        self.buf_r.clear();
+        self.dry_buf_l.clear();
+        self.dry_buf_r.clear();
+
+        let frames = in_l.len().min(in_r.len());
+        self.total_in_frames = self.total_in_frames.saturating_add(frames as u64);
+        for (&l, &r) in in_l.iter().zip(in_r.iter()) {
+            self.push_input_sample(l, r);
+        }
+
+        self.run_resampler_and_post(telemetry)
+    }
+
+    /// Flushes all 3 latency stages (FIR -> resampler -> limiter) cleanly at EOF and runs
+    /// post-resampler stages (crossfeed, volume/A-B ramp, limiter, telemetry), trimming any
+    /// excess trailing padding beyond `expected_total_out`.
+    pub fn flush_tail<'a>(
+        &'a mut self,
+        telemetry: &AudioTelemetry,
+    ) -> (&'a [f64], &'a [f64]) {
+        if self.total_in_frames == 0 {
+            self.resamp_l.clear();
+            self.resamp_r.clear();
+            return (&self.resamp_l, &self.resamp_r);
+        }
+
+        self.flush_l.clear();
+        self.flush_r.clear();
+        self.flush_dry_l.clear();
+        self.flush_dry_r.clear();
+
+        // Stage (a): Drain FIR delay line (if active) through resampler into flush buffers.
+        if self.fir_latency_active {
+            self.buf_l.clear();
+            self.buf_r.clear();
+            self.dry_buf_l.clear();
+            self.dry_buf_r.clear();
+            for _ in 0..FIR_DELAY_SAMPLES {
+                self.push_input_sample(0.0, 0.0);
+            }
+            if self.resampler.is_passthrough() {
+                self.flush_l.extend_from_slice(&self.buf_l);
+                self.flush_r.extend_from_slice(&self.buf_r);
+                self.flush_dry_l.extend_from_slice(&self.dry_buf_l);
+                self.flush_dry_r.extend_from_slice(&self.dry_buf_r);
+            } else {
+                self.resampler.process_stereo(
+                    &self.buf_l,
+                    &self.buf_r,
+                    &mut self.resamp_l,
+                    &mut self.resamp_r,
+                );
+                self.dry_resampler.process_stereo(
+                    &self.dry_buf_l,
+                    &self.dry_buf_r,
+                    &mut self.dry_resamp_l,
+                    &mut self.dry_resamp_r,
+                );
+                self.flush_l.extend_from_slice(&self.resamp_l);
+                self.flush_r.extend_from_slice(&self.resamp_r);
+                self.flush_dry_l.extend_from_slice(&self.dry_resamp_l);
+                self.flush_dry_r.extend_from_slice(&self.dry_resamp_r);
+            }
+        }
+
+        // Stage (b): Drain resampler & dry_resampler internal overlap buffers.
+        self.resampler.flush(&mut self.resamp_l, &mut self.resamp_r);
+        self.dry_resampler
+            .flush(&mut self.dry_resamp_l, &mut self.dry_resamp_r);
+        self.flush_l.extend_from_slice(&self.resamp_l);
+        self.flush_r.extend_from_slice(&self.resamp_r);
+        self.flush_dry_l.extend_from_slice(&self.dry_resamp_l);
+        self.flush_dry_r.extend_from_slice(&self.dry_resamp_r);
+
+        // Stage (c): Drain limiter lookahead delay line (if active).
+        if self.limiter_latency_active {
+            let lim_delay = self.limiter.delay_samples();
+            self.flush_l
+                .resize(self.flush_l.len().saturating_add(lim_delay), 0.0);
+            self.flush_r
+                .resize(self.flush_r.len().saturating_add(lim_delay), 0.0);
+            self.flush_dry_l
+                .resize(self.flush_dry_l.len().saturating_add(lim_delay), 0.0);
+            self.flush_dry_r
+                .resize(self.flush_dry_r.len().saturating_add(lim_delay), 0.0);
+        }
+
+        // Stage (e): Trim excess trailing padding beyond expected_total_out.
+        let expected_total_out = if self.capture_rate > 0 {
+            ((self.total_in_frames as f64) * (self.output_rate as f64)
+                / (self.capture_rate as f64))
+                .round() as u64
+        } else {
+            self.total_in_frames
+        } + (self.latency_samples() as u64);
+        let max_tail = expected_total_out.saturating_sub(self.total_out_frames) as usize;
+        let avail = self
+            .flush_l
+            .len()
+            .min(self.flush_r.len())
+            .min(self.flush_dry_l.len())
+            .min(self.flush_dry_r.len());
+        let keep = avail.min(max_tail);
+
+        // Stage (d): Copy trimmed flush buffers into resamp buffers and run post-resampler stages.
+        self.resamp_l.clear();
+        self.resamp_r.clear();
+        self.dry_resamp_l.clear();
+        self.dry_resamp_r.clear();
+        self.resamp_l.extend_from_slice(&self.flush_l[..keep]);
+        self.resamp_r.extend_from_slice(&self.flush_r[..keep]);
+        self.dry_resamp_l
+            .extend_from_slice(&self.flush_dry_l[..keep]);
+        self.dry_resamp_r
+            .extend_from_slice(&self.flush_dry_r[..keep]);
+        self.run_post_resampler(telemetry)
     }
 
     #[inline]
@@ -1943,5 +2233,523 @@ mod tests {
                 "{in_rate}->{out_rate}: measured peak at {peak_idx}, expected {expected_out_idx} (diff={diff})"
             );
         }
+    }
+
+    #[test]
+    fn test_process_frames_f64_24bit_exact_zero_lsb() {
+        let settings = DspSettings {
+            fir_eq_enabled: false,
+            crossfeed_enabled: false,
+            limiter_enabled: false,
+            dither_enabled: false,
+            volume_percent: 100.0,
+            gain_boost_db: 0.0,
+            ab_bypass: false,
+            ..DspSettings::default()
+        };
+        let mut pipe = DspPipeline::new(48000, 48000, &settings);
+        let telem = AudioTelemetry::default();
+
+        let mut rng = SmallRng::seed_from_u64(0x24B1_77E5_7000_0001);
+        let total = 96_000usize;
+        let mut codes_l = Vec::with_capacity(total);
+        let mut codes_r = Vec::with_capacity(total);
+        for i in 0..total {
+            let (cl, cr): (i32, i32) = match i {
+                0 => (-8_388_608, 8_388_607),
+                1 => (8_388_607, -8_388_608),
+                2 => (0, 0),
+                3 => (1, -1),
+                4 => (-1, 1),
+                5 => (8_388_606, -8_388_607),
+                _ => (
+                    rng.gen_range(-8_388_608..=8_388_607),
+                    rng.gen_range(-8_388_608..=8_388_607),
+                ),
+            };
+            codes_l.push(cl);
+            codes_r.push(cr);
+        }
+
+        const SCALE: f64 = 8_388_608.0;
+        let mut in_l = Vec::with_capacity(512);
+        let mut in_r = Vec::with_capacity(512);
+        let mut out_l_all = Vec::with_capacity(total);
+        let mut out_r_all = Vec::with_capacity(total);
+
+        let mut pos = 0usize;
+        while pos < total {
+            let end = (pos + 512).min(total);
+            in_l.clear();
+            in_r.clear();
+            for i in pos..end {
+                in_l.push((codes_l[i] as f64) / SCALE);
+                in_r.push((codes_r[i] as f64) / SCALE);
+            }
+            let (ol, or) = pipe.process_frames_f64(&in_l, &in_r, &telem);
+            assert_eq!(ol.len(), end - pos);
+            assert_eq!(or.len(), end - pos);
+            out_l_all.extend_from_slice(ol);
+            out_r_all.extend_from_slice(or);
+            pos = end;
+        }
+
+        let mut mismatches = 0usize;
+        for i in 0..total {
+            let ql_in32 = pipe.quantize_24_in_32(out_l_all[i]) >> 8;
+            let qr_in32 = pipe.quantize_24_in_32(out_r_all[i]) >> 8;
+            let ql_raw = pipe.quantize_24_raw(out_l_all[i]);
+            let qr_raw = pipe.quantize_24_raw(out_r_all[i]);
+            if ql_in32 != codes_l[i]
+                || qr_in32 != codes_r[i]
+                || ql_raw != codes_l[i]
+                || qr_raw != codes_r[i]
+            {
+                mismatches += 1;
+            }
+        }
+        assert_eq!(
+            mismatches, 0,
+            "process_frames_f64 24-bit round-trip had {mismatches}/{total} LSB errors"
+        );
+
+        // Verify exact f64 bit preservation (no hidden f64 -> f32 -> f64 downcast)
+        let f64_l = [0.25_f64 + 1e-12_f64, -0.5_f64 + 1e-12_f64];
+        let f64_r = [-0.25_f64 + 1e-12_f64, 0.5_f64 - 1e-12_f64];
+        let (fl, fr) = pipe.process_frames_f64(&f64_l, &f64_r, &telem);
+        assert!((fl[0] - f64_l[0]).abs() < 1e-15);
+        assert!((fl[1] - f64_l[1]).abs() < 1e-15);
+        assert!((fr[0] - f64_r[0]).abs() < 1e-15);
+        assert!((fr[1] - f64_r[1]).abs() < 1e-15);
+    }
+
+    #[test]
+    fn test_flush_tail_drains_resampler_eof() {
+        let settings = DspSettings {
+            fir_eq_enabled: false,
+            crossfeed_enabled: false,
+            limiter_enabled: false,
+            dither_enabled: false,
+            volume_percent: 100.0,
+            gain_boost_db: 0.0,
+            ab_bypass: false,
+            ..DspSettings::default()
+        };
+        let mut pipe = DspPipeline::new(96000, 48000, &settings);
+        let telem = AudioTelemetry::default();
+
+        // Feed an impulse near the end of an odd-length input that does not fill a chunk
+        let mut in_l = vec![0.0_f64; 3000];
+        let mut in_r = vec![0.0_f64; 3000];
+        in_l[2999] = 0.75;
+        in_r[2999] = -0.75;
+
+        let mut all_l = Vec::new();
+        let mut all_r = Vec::new();
+        let (ol, or) = pipe.process_frames_f64(&in_l, &in_r, &telem);
+        all_l.extend_from_slice(ol);
+        all_r.extend_from_slice(or);
+
+        let (fl, fr) = pipe.flush_tail(&telem);
+        assert!(!fl.is_empty() && fl.len() == fr.len());
+        all_l.extend_from_slice(fl);
+        all_r.extend_from_slice(fr);
+
+        let peak_l = all_l.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        let peak_r = all_r.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+        assert!(
+            peak_l > 0.15 && peak_r > 0.15,
+            "flush_tail lost EOF impulse: peak_l={peak_l:.6}, peak_r={peak_r:.6}"
+        );
+
+        // Passthrough flush_tail must return empty cleanly without panicking
+        let mut pass_pipe = DspPipeline::new(48000, 48000, &settings);
+        let (pl, pr) = pass_pipe.flush_tail(&telem);
+        assert!(pl.is_empty() && pr.is_empty());
+    }
+
+    #[test]
+    fn test_fixed_latency_flush_tail_preserves_end_impulse() {
+        let settings = DspSettings {
+            fir_eq_enabled: false,
+            crossfeed_enabled: false,
+            limiter_enabled: false,
+            dither_enabled: false,
+            volume_percent: 100.0,
+            gain_boost_db: 0.0,
+            ab_bypass: false,
+            ..DspSettings::default()
+        };
+        let cases: [(u32, u32, f64); 3] = [
+            (44100, 44100, 0.15),
+            (96000, 96000, 0.15),
+            (96000, 48000, 0.08),
+        ];
+
+        for (in_rate, out_rate, min_peak) in cases {
+            let mut pipe = DspPipeline::new_fixed_latency(in_rate, out_rate, &settings);
+            let telem = AudioTelemetry::default();
+            let total_in = 8192usize;
+            let mut in_l = vec![0.0_f64; total_in];
+            let mut in_r = vec![0.0_f64; total_in];
+            in_l[total_in - 1] = 0.5;
+            in_r[total_in - 1] = -0.5;
+
+            let mut all_l = Vec::new();
+            let mut all_r = Vec::new();
+            let (ol, or) = pipe.process_frames_f64(&in_l, &in_r, &telem);
+            all_l.extend_from_slice(ol);
+            all_r.extend_from_slice(or);
+
+            let (fl, fr) = pipe.flush_tail(&telem);
+            assert!(!fl.is_empty() && fl.len() == fr.len());
+            all_l.extend_from_slice(fl);
+            all_r.extend_from_slice(fr);
+
+            let peak_l = all_l.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            let peak_r = all_r.iter().fold(0.0_f64, |acc, &v| acc.max(v.abs()));
+            assert!(
+                peak_l > min_peak && peak_r > min_peak,
+                "({in_rate}->{out_rate}) fixed-latency flush_tail lost end impulse: peak_l={peak_l:.6}, peak_r={peak_r:.6}, min={min_peak}"
+            );
+
+            let expected_total_out = ((total_in as f64) * (out_rate as f64) / (in_rate as f64))
+                .round() as usize
+                + pipe.latency_samples();
+            assert_eq!(
+                all_l.len(),
+                expected_total_out,
+                "({in_rate}->{out_rate}) unexpected total output length after flush_tail"
+            );
+        }
+    }
+
+    #[test]
+    fn test_reset_state_on_seek_eliminates_stale_dsp_tail() {
+        let settings = DspSettings {
+            fir_eq_enabled: false,
+            crossfeed_enabled: false,
+            limiter_enabled: false,
+            dither_enabled: false,
+            volume_percent: 100.0,
+            gain_boost_db: 0.0,
+            ab_bypass: false,
+            ..DspSettings::default()
+        };
+        let cases: [(u32, u32); 3] = [(44100, 44100), (96000, 96000), (96000, 48000)];
+
+        for (in_rate, out_rate) in cases {
+            let mut pipe = DspPipeline::new_fixed_latency(in_rate, out_rate, &settings);
+            let telem = AudioTelemetry::default();
+
+            let tone_l = vec![0.25_f64; 8192];
+            let tone_r = vec![-0.25_f64; 8192];
+            let _ = pipe.process_frames_f64(&tone_l, &tone_r, &telem);
+
+            pipe.reset_state();
+
+            let zero_l = vec![0.0_f64; 8192];
+            let zero_r = vec![0.0_f64; 8192];
+            let (ol, or) = pipe.process_frames_f64(&zero_l, &zero_r, &telem);
+            let stale_count = ol
+                .iter()
+                .chain(or.iter())
+                .filter(|&&v| v.abs() > 1e-6)
+                .count();
+            assert_eq!(
+                stale_count, 0,
+                "({in_rate}->{out_rate}) reset_state leaked {stale_count} stale samples > 1e-6"
+            );
+        }
+    }
+
+    #[test]
+    fn test_non_finite_gain_and_preamp_sanitized() {
+        assert_eq!(DspPipeline::percent_to_linear(f32::NAN), 0.0);
+        assert_eq!(DspPipeline::percent_to_linear(f32::INFINITY), 0.0);
+        assert_eq!(DspPipeline::percent_to_linear(f32::NEG_INFINITY), 0.0);
+        assert_eq!(DspPipeline::boost_db_to_linear(f32::NAN), 1.0);
+        assert_eq!(DspPipeline::boost_db_to_linear(f32::INFINITY), 1.0);
+        assert_eq!(DspPipeline::boost_db_to_linear(f32::NEG_INFINITY), 1.0);
+
+        let settings = DspSettings {
+            use_autoeq: true,
+            preamp_db: f64::NAN,
+            custom_bands: vec![EqBand {
+                freq_hz: 1000.0,
+                gain_db: 1.0,
+                q: 1.0,
+                filter_type: fir_eq::FilterType::Peaking,
+            }],
+            volume_percent: f32::NAN,
+            gain_boost_db: f32::NAN,
+            ..DspSettings::default()
+        };
+        assert_eq!(settings.active_preamp_db(), 0.0);
+
+        // Zero capture rate must not panic in new(), latency_samples(), or flush_tail()
+        let mut pipe = DspPipeline::new_fixed_latency(0, 48000, &settings);
+        let telem = AudioTelemetry::default();
+        assert_eq!(pipe.resampler_error_count(), 0);
+        let _ = pipe.latency_samples();
+        let (fl, fr) = pipe.flush_tail(&telem);
+        assert!(fl.is_empty() && fr.is_empty());
+    }
+
+    #[test]
+    fn test_src_pull_chunk_aware_zero_underfills_all_review54_cases() {
+        let cases: &[(u32, u32, usize)] = &[
+            (48_000, 44_100, 896),
+            (44_100, 48_000, 1024),
+            (48_000, 96_000, 1936),
+            (96_000, 48_000, 976),
+            (44_100, 48_000, 976),
+            (48_000, 48_000, 976),
+            (8_000, 48_000, 960),
+            (44_100, 96_000, 1920),
+            (48_000, 44_100, 888),
+        ];
+
+        for &(src_rate, out_rate, block_frames) in cases {
+            let settings = DspSettings {
+                limiter_enabled: false,
+                ..DspSettings::default()
+            };
+            let mut dsp = DspPipeline::new_fixed_latency(src_rate, out_rate, &settings);
+            let tel = AudioTelemetry::default();
+            let ratio = (src_rate as f64) / (out_rate as f64);
+            let max_in_frames = block_frames * 4 + 512;
+            let in_l = vec![0.1_f64; max_in_frames];
+            let in_r = vec![0.1_f64; max_in_frames];
+            let mut out_q_l: Vec<f64> = Vec::new();
+            let mut out_q_r: Vec<f64> = Vec::new();
+
+            let mut underfills = 0usize;
+            for _ in 0..55 {
+                let mut guard = 0;
+                while out_q_l.len() < block_frames && guard < 16 {
+                    guard += 1;
+                    let deficit_out = block_frames - out_q_l.len();
+                    let need = compute_pull_frames(
+                        deficit_out,
+                        ratio,
+                        dsp.resampler_input_frames_needed(),
+                        max_in_frames,
+                    );
+                    let (pl, pr) = dsp.process_frames_f64(&in_l[..need], &in_r[..need], &tel);
+                    out_q_l.extend_from_slice(pl);
+                    out_q_r.extend_from_slice(pr);
+                }
+                if out_q_l.len() < block_frames {
+                    underfills += 1;
+                } else {
+                    out_q_l.drain(..block_frames);
+                    out_q_r.drain(..block_frames);
+                }
+            }
+            assert_eq!(
+                underfills, 0,
+                "unexpected SRC underfill for {src_rate}->{out_rate} block={block_frames}"
+            );
+        }
+
+        // Fragmented small-burst source (256 frames available per step) also converges cleanly.
+        let settings = DspSettings {
+            limiter_enabled: false,
+            ..DspSettings::default()
+        };
+        let mut dsp = DspPipeline::new_fixed_latency(44_100, 48_000, &settings);
+        let tel = AudioTelemetry::default();
+        let ratio = 44_100.0 / 48_000.0;
+        let mut q_len = 0usize;
+        let src_burst = vec![0.05_f64; 256];
+        for _ in 0..16 {
+            let need = compute_pull_frames(
+                976usize.saturating_sub(q_len),
+                ratio,
+                dsp.resampler_input_frames_needed(),
+                4096,
+            );
+            let take = need.min(src_burst.len());
+            let (pl, _) = dsp.process_frames_f64(&src_burst[..take], &src_burst[..take], &tel);
+            q_len += pl.len();
+            if q_len >= 976 {
+                break;
+            }
+        }
+        assert!(
+            q_len >= 976,
+            "fragmented bursts must fill 976-frame block, got {q_len}"
+        );
+    }
+
+    #[test]
+    fn test_json_custom_eq_band_bounds_match_autoeq() {
+        let json = r#"{
+            "fir_eq_enabled": true,
+            "crossfeed_enabled": false,
+            "limiter_enabled": false,
+            "dither_enabled": false,
+            "volume_percent": 100.0,
+            "use_autoeq": true,
+            "preamp_db": 0.0,
+            "custom_bands": [
+                { "freq_hz": 1000.0, "gain_db": 60.0, "q": 0.707, "filter_type": "Peaking" },
+                { "freq_hz": 2000.0, "gain_db": 10000.0, "q": 1000.0, "filter_type": "Peaking" },
+                { "freq_hz": 100.0, "gain_db": -999.0, "q": 0.001, "filter_type": "LowShelf" },
+                { "freq_hz": 2.0, "gain_db": 12.0, "q": 1.0, "filter_type": "Peaking" }
+            ]
+        }"#;
+        let parsed: DspSettings = serde_json::from_str(json).unwrap();
+        assert_eq!(parsed.custom_bands.len(), 3);
+        assert_eq!(parsed.custom_bands[0].gain_db, 24.0);
+        assert_eq!(parsed.custom_bands[1].gain_db, 24.0);
+        assert_eq!(parsed.custom_bands[1].q, 20.0);
+        assert_eq!(parsed.custom_bands[2].gain_db, -24.0);
+        assert_eq!(parsed.custom_bands[2].q, 0.1);
+
+        // Runtime peak parity: +60 dB and +10000 dB single 1 kHz band must match +24 dB exactly.
+        let measure_peak = |gain_db: f64| -> f64 {
+            let s = DspSettings {
+                fir_eq_enabled: true,
+                crossfeed_enabled: false,
+                limiter_enabled: false,
+                dither_enabled: false,
+                volume_percent: 100.0,
+                use_autoeq: true,
+                preamp_db: 0.0,
+                custom_bands: vec![EqBand {
+                    freq_hz: 1000.0,
+                    gain_db,
+                    q: 0.707,
+                    filter_type: fir_eq::FilterType::Peaking,
+                }],
+                ..DspSettings::default()
+            };
+            let mut dsp = DspPipeline::new_fixed_latency(48_000, 48_000, &s);
+            let tel = AudioTelemetry::default();
+            let n = 32_768usize;
+            let sig: Vec<f64> = (0..n)
+                .map(|i| 0.001 * (2.0 * std::f64::consts::PI * 1000.0 * i as f64 / 48_000.0).sin())
+                .collect();
+            let (out_l, _) = dsp.process_frames_f64(&sig, &sig, &tel);
+            out_l[16_384..]
+                .iter()
+                .map(|v| v.abs())
+                .fold(0.0_f64, f64::max)
+        };
+        let p24 = measure_peak(24.0);
+        let p60 = measure_peak(60.0);
+        let p10k = measure_peak(10_000.0);
+        assert!((p60 - p24).abs() < 1e-12, "p60={p60} != p24={p24}");
+        assert!((p10k - p24).abs() < 1e-12, "p10k={p10k} != p24={p24}");
+    }
+
+    #[test]
+    fn test_try_new_fixed_latency_rejects_extreme_ratio() {
+        let err = DspPipeline::try_new_fixed_latency(1, 48_000, &DspSettings::default())
+            .err()
+            .expect("1 Hz -> 48 kHz must be rejected before allocating FFT resampler");
+        assert!(err.contains("không an toàn"), "{err}");
+    }
+
+    #[test]
+    fn test_ab_bypass_auto_gain_includes_autoeq_preamp() {
+        let mut settings = DspSettings {
+            fir_eq_enabled: true,
+            use_autoeq: true,
+            preamp_db: -6.0,
+            custom_bands: vec![EqBand {
+                freq_hz: 1000.0,
+                gain_db: 4.0,
+                q: 1.0,
+                filter_type: fir_eq::FilterType::Peaking,
+            }],
+            ab_bypass: true,
+            ..DspSettings::default()
+        };
+        let expected_db = estimate_auto_gain_db(&settings.active_combined_bands(), 48_000.0) - 6.0;
+        let expected_lin = 10.0_f64.powf(expected_db / 20.0);
+
+        let mut pipe = DspPipeline::new_fixed_latency(48_000, 48_000, &settings);
+        assert!(
+            (pipe.target_ab_gain_lin - expected_lin).abs() < 1e-12,
+            "initial target_ab_gain_lin={} != expected={expected_lin}",
+            pipe.target_ab_gain_lin
+        );
+
+        settings.ab_bypass = false;
+        pipe.apply_settings(&settings, false);
+        assert!((pipe.target_ab_gain_lin - 1.0).abs() < 1e-12);
+
+        settings.ab_bypass = true;
+        pipe.apply_settings(&settings, false);
+        assert!(
+            (pipe.target_ab_gain_lin - expected_lin).abs() < 1e-12,
+            "updated target_ab_gain_lin={} != expected={expected_lin}",
+            pipe.target_ab_gain_lin
+        );
+    }
+
+    #[test]
+    fn test_fir_off_with_autoeq_preamp_no_delayed_dip() {
+        let mut settings = DspSettings {
+            fir_eq_enabled: true,
+            use_autoeq: true,
+            preamp_db: -6.0,
+            custom_bands: vec![EqBand {
+                freq_hz: 1000.0,
+                gain_db: 3.0,
+                q: 1.0,
+                filter_type: fir_eq::FilterType::Peaking,
+            }],
+            crossfeed_enabled: false,
+            limiter_enabled: false,
+            dither_enabled: false,
+            volume_percent: 100.0,
+            gain_boost_db: 0.0,
+            ab_bypass: false,
+            ..DspSettings::default()
+        };
+        let mut pipe = DspPipeline::new_fixed_latency(48_000, 48_000, &settings);
+        let telem = AudioTelemetry::default();
+        let dc = vec![0.2_f64; 512];
+
+        for _ in 0..16 {
+            let _ = pipe.process_frames_f64(&dc, &dc, &telem);
+        }
+
+        settings.fir_eq_enabled = false;
+        pipe.apply_settings(&settings, false);
+        assert!((pipe.current_preamp_lin - 1.0).abs() < 1e-12);
+
+        let mut after = Vec::with_capacity(8192);
+        for _ in 0..16 {
+            let (ol, _) = pipe.process_frames_f64(&dc, &dc, &telem);
+            after.extend_from_slice(ol);
+        }
+
+        // Skip past 960-sample crossfade + 109-sample fixed limiter latency @ 48 kHz.
+        for (i, &v) in after.iter().enumerate().skip(1200) {
+            assert!(
+                (v - 0.2).abs() < 1e-6,
+                "delayed preamp dip/step at sample {i} after FIR off: {v}"
+            );
+        }
+    }
+}
+
+#[test]
+fn preamp_limits_apply_to_config_and_live_updates() {
+    let (_, bands) = fir_eq::parse_autoeq_txt("Filter 1: ON PK Fc 1000 Hz Gain 1 dB Q 1");
+    for (input, expected) in [(60., 6.), (10000., 6.), (-100., -24.), (-3., -3.)] {
+        let mut cfg = DspSettings {
+            preamp_db: input, use_autoeq: true, custom_bands: bands.clone(), ..Default::default()
+        };
+        assert_eq!(cfg.active_preamp_db(), expected);
+        let saved = serde_json::to_string(&cfg).unwrap();
+        assert_eq!(serde_json::from_str::<DspSettings>(&saved).unwrap().preamp_db, expected);
+        cfg.preamp_db = f64::NAN;
+        assert_eq!(cfg.active_preamp_db(), 0.0);
     }
 }

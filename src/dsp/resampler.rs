@@ -1,5 +1,100 @@
 use rubato::{FftFixedIn, Resampler};
 
+/// Maximum FFT block length allowed per resampler stage (128K frames).
+/// Covers every standard audio pair (`8–768 kHz` ↔ `8–768 kHz`) with huge margin
+/// while rejecting crafted extreme-ratio inputs (e.g. `1 Hz -> 48/192 kHz`) before allocation.
+pub const MAX_RESAMPLER_FFT_SIZE: u64 = 131_072;
+
+/// Maximum conservative estimated memory per stereo resampler instance (32 MiB).
+/// Two instances (wet + dry A/B path) stay bounded well under 64 MiB.
+pub const MAX_RESAMPLER_ESTIMATED_BYTES: u64 = 32 * 1024 * 1024;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ResamplerPlan {
+    pub chunk_size_in: usize,
+    pub fft_size_in: u64,
+    pub fft_size_out: u64,
+    pub estimated_bytes: u64,
+}
+
+fn gcd_u64(mut a: u64, mut b: u64) -> u64 {
+    while b != 0 {
+        let r = a % b;
+        a = b;
+        b = r;
+    }
+    a
+}
+
+/// Computes the exact `rubato::FftFixedIn<f64>` sizing and a conservative memory estimate
+/// using checked integer arithmetic BEFORE allocating any vectors or FFT plans.
+/// Returns `Ok(None)` for zero-overhead passthrough (`in_rate == out_rate || 0`),
+/// `Ok(Some(plan))` when safely within budget, or `Err(reason)` when out of budget.
+pub fn estimate_resampler_plan(in_rate: u32, out_rate: u32) -> Result<Option<ResamplerPlan>, String> {
+    if in_rate == 0 || out_rate == 0 || in_rate == out_rate {
+        return Ok(None);
+    }
+
+    let in_u64 = u64::from(in_rate);
+    let out_u64 = u64::from(out_rate);
+    let ratio_down = in_u64.div_ceil(out_u64).max(1);
+    let sub_chunks: u64 = 2;
+
+    let chunk_size_u64 = 1024u64
+        .checked_mul(ratio_down)
+        .ok_or_else(|| format!("Tỷ lệ resample {in_rate} -> {out_rate} Hz bị tràn kích thước chunk"))?;
+    let chunk_size_in = usize::try_from(chunk_size_u64)
+        .map_err(|_| format!("Tỷ lệ resample {in_rate} -> {out_rate} Hz vượt giới hạn usize"))?;
+
+    let g = gcd_u64(in_u64, out_u64);
+    let in_step = in_u64 / g;
+    let out_step = out_u64 / g;
+
+    // rubato FftFixedIn chooses fft_size_in as a multiple of in_step >= chunk_size_in / sub_chunks,
+    // and fft_size_out = (fft_size_in / in_step) * out_step.
+    let min_fft_in = chunk_size_u64.div_ceil(sub_chunks);
+    let k = min_fft_in.div_ceil(in_step);
+    let fft_size_in = k
+        .checked_mul(in_step)
+        .ok_or_else(|| format!("Tỷ lệ resample {in_rate} -> {out_rate} Hz tràn kích thước FFT đầu vào"))?;
+    let fft_size_out = k
+        .checked_mul(out_step)
+        .ok_or_else(|| format!("Tỷ lệ resample {in_rate} -> {out_rate} Hz tràn kích thước FFT đầu ra"))?;
+
+    // Conservative stereo f64 memory estimate covering in_l/in_r, out_l/out_r (up to
+    // (sub_chunks + 1) * fft_size_out), plus rubato FFT / overlap / filter scratch buffers.
+    let stereo_f64_bytes: u64 = 16;
+    let in_bytes = chunk_size_u64.checked_mul(stereo_f64_bytes);
+    let fft_in_bytes = fft_size_in
+        .checked_mul(4)
+        .and_then(|v| v.checked_mul(stereo_f64_bytes));
+    let fft_out_bytes = fft_size_out
+        .checked_mul(6)
+        .and_then(|v| v.checked_mul(stereo_f64_bytes));
+    let estimated_bytes = in_bytes
+        .and_then(|a| fft_in_bytes.and_then(|b| a.checked_add(b)))
+        .and_then(|ab| fft_out_bytes.and_then(|c| ab.checked_add(c)))
+        .ok_or_else(|| format!("Tỷ lệ resample {in_rate} -> {out_rate} Hz tràn ước lượng bộ nhớ"))?;
+
+    if fft_size_in > MAX_RESAMPLER_FFT_SIZE
+        || fft_size_out > MAX_RESAMPLER_FFT_SIZE
+        || estimated_bytes > MAX_RESAMPLER_ESTIMATED_BYTES
+    {
+        return Err(format!(
+            "Tỷ lệ resample không an toàn ({in_rate} Hz -> {out_rate} Hz, FFT {fft_size_in}->{fft_size_out}, ước tính ~{} MiB vượt giới hạn {} MiB)",
+            estimated_bytes.div_ceil(1024 * 1024),
+            MAX_RESAMPLER_ESTIMATED_BYTES / (1024 * 1024)
+        ));
+    }
+
+    Ok(Some(ResamplerPlan {
+        chunk_size_in,
+        fft_size_in,
+        fft_size_out,
+        estimated_bytes,
+    }))
+}
+
 /// High-precision `f64` stereo FFT resampler backed by `rubato::FftFixedIn<f64>`.
 /// Scales input chunk size with downsampling ratio so antialiasing stopband stays steep
 /// across all common pairs (`44.1 / 48 / 88.2 / 96 / 176.4 / 192 kHz`).
@@ -17,9 +112,9 @@ pub struct StereoResampler {
 }
 
 impl StereoResampler {
-    pub fn new(in_rate: u32, out_rate: u32) -> Self {
-        if in_rate == out_rate {
-            return Self {
+    pub fn try_new(in_rate: u32, out_rate: u32) -> Result<Self, String> {
+        let Some(plan) = estimate_resampler_plan(in_rate, out_rate)? else {
+            return Ok(Self {
                 inner: None,
                 chunk_size_in: 0,
                 in_l: Vec::new(),
@@ -29,12 +124,10 @@ impl StereoResampler {
                 fill: 0,
                 has_pending: false,
                 error_count: 0,
-            };
-        }
+            });
+        };
 
-        let ratio_down = ((in_rate as f64) / (out_rate as f64)).ceil() as usize;
-        // Scale chunk_size_in so even 192 -> 48 kHz gets a long anti-aliasing FFT kernel
-        let chunk_size_in = 1024 * ratio_down.max(1);
+        let chunk_size_in = plan.chunk_size_in;
         let sub_chunks = 2usize;
 
         let inner = FftFixedIn::<f64>::new(
@@ -44,10 +137,10 @@ impl StereoResampler {
             sub_chunks,
             2,
         )
-        .expect("Failed to initialize rubato FftFixedIn");
+        .map_err(|e| format!("Không khởi tạo được bộ resample ({in_rate} -> {out_rate} Hz): {e}"))?;
         let max_out = inner.output_frames_max();
 
-        Self {
+        Ok(Self {
             inner: Some(inner),
             chunk_size_in,
             in_l: vec![0.0; chunk_size_in],
@@ -57,21 +150,47 @@ impl StereoResampler {
             fill: 0,
             has_pending: false,
             error_count: 0,
-        }
+        })
+    }
+
+    #[allow(dead_code)]
+    pub fn new(in_rate: u32, out_rate: u32) -> Self {
+        Self::try_new(in_rate, out_rate).expect("Failed to initialize rubato FftFixedIn")
     }
 
     pub fn is_passthrough(&self) -> bool {
         self.inner.is_none()
     }
 
-    #[allow(dead_code)]
     pub fn error_count(&self) -> u64 {
         self.error_count
     }
 
-    #[allow(dead_code)]
     pub fn output_delay(&self) -> usize {
         self.inner.as_ref().map_or(0, |r| r.output_delay())
+    }
+
+    /// Returns the number of additional input frames needed to complete the next FFT chunk
+    /// (`0` when running in zero-overhead passthrough mode).
+    pub fn input_frames_needed(&self) -> usize {
+        if self.inner.is_none() {
+            0
+        } else {
+            self.chunk_size_in.saturating_sub(self.fill)
+        }
+    }
+
+    /// Resets all buffered input/output samples and the underlying FFT resampler state.
+    pub fn reset(&mut self) {
+        self.in_l.fill(0.0);
+        self.in_r.fill(0.0);
+        self.out_l.fill(0.0);
+        self.out_r.fill(0.0);
+        self.fill = 0;
+        self.has_pending = false;
+        if let Some(ref mut resampler) = self.inner {
+            resampler.reset();
+        }
     }
 
     /// Processes input `(src_l, src_r)` slices and writes resampled stereo output to `dst_l`/`dst_r`.
@@ -181,13 +300,7 @@ impl StereoResampler {
             }
         }
 
-        self.in_l.fill(0.0);
-        self.in_r.fill(0.0);
-        self.out_l.fill(0.0);
-        self.out_r.fill(0.0);
-        self.fill = 0;
-        self.has_pending = false;
-        resampler.reset();
+        self.reset();
     }
 }
 
@@ -302,6 +415,57 @@ mod tests {
                 residual < 1e-3,
                 "({in_rate}, {out_rate}, {total_len}) post-flush residual too large: {residual:.6}"
             );
+        }
+    }
+
+    #[test]
+    fn test_resampler_plan_guards_extreme_ratios_and_allows_standard_pairs() {
+        // Extreme crafted low input rates must be rejected cleanly with zero allocation.
+        for &(in_rate, out_rate) in &[
+            (1, 48_000),
+            (1, 192_000),
+            (1, 44_100),
+            (10, 192_000),
+            (100, 192_000),
+        ] {
+            let err = estimate_resampler_plan(in_rate, out_rate)
+                .expect_err(&format!("expected budget rejection for {in_rate} -> {out_rate}"));
+            assert!(err.contains("không an toàn"), "{err}");
+            assert!(StereoResampler::try_new(in_rate, out_rate).is_err());
+        }
+
+        // Passthrough cases return Ok(None).
+        assert_eq!(estimate_resampler_plan(48_000, 48_000).unwrap(), None);
+        assert_eq!(estimate_resampler_plan(0, 48_000).unwrap(), None);
+
+        // Standard audio pairs from 8 kHz through 192 kHz (and 768 kHz downsampling) must pass.
+        for &(in_rate, out_rate) in &[
+            (8_000, 44_100),
+            (8_000, 48_000),
+            (8_000, 192_000),
+            (11_025, 48_000),
+            (11_025, 192_000),
+            (22_050, 48_000),
+            (44_100, 48_000),
+            (44_100, 96_000),
+            (44_100, 192_000),
+            (48_000, 44_100),
+            (48_000, 96_000),
+            (48_000, 192_000),
+            (88_200, 48_000),
+            (96_000, 44_100),
+            (96_000, 48_000),
+            (176_400, 48_000),
+            (192_000, 44_100),
+            (192_000, 48_000),
+            (768_000, 48_000),
+        ] {
+            let plan = estimate_resampler_plan(in_rate, out_rate)
+                .unwrap_or_else(|e| panic!("standard pair {in_rate}->{out_rate} failed: {e}"))
+                .expect("non-equal rates should produce a plan");
+            assert!(plan.fft_size_in <= MAX_RESAMPLER_FFT_SIZE);
+            assert!(plan.fft_size_out <= MAX_RESAMPLER_FFT_SIZE);
+            assert!(plan.estimated_bytes <= MAX_RESAMPLER_ESTIMATED_BYTES);
         }
     }
 }

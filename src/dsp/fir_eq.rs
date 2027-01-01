@@ -15,12 +15,44 @@ pub enum FilterType {
     HighShelf,
 }
 
+pub const EQ_MIN_GAIN_DB: f64 = -24.0;
+pub const EQ_MAX_GAIN_DB: f64 = 24.0;
+pub const EQ_MIN_Q: f64 = 0.1;
+pub const EQ_MAX_Q: f64 = 20.0;
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct EqBand {
     pub freq_hz: f64,
     pub gain_db: f64,
     pub q: f64,
     pub filter_type: FilterType,
+}
+
+impl EqBand {
+    /// Normalizes a band to the same safe finite bounds enforced by `parse_autoeq_txt`.
+    pub fn normalized(&self) -> Self {
+        let freq_hz = if self.freq_hz.is_finite() {
+            self.freq_hz.max(5.0)
+        } else {
+            1000.0
+        };
+        let gain_db = if self.gain_db.is_finite() {
+            self.gain_db.clamp(EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB)
+        } else {
+            0.0
+        };
+        let q = if self.q.is_finite() {
+            self.q.clamp(EQ_MIN_Q, EQ_MAX_Q)
+        } else {
+            0.707
+        };
+        Self {
+            freq_hz,
+            gain_db,
+            q,
+            filter_type: self.filter_type,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -104,7 +136,9 @@ pub fn parse_autoeq_txt(content: &str) -> (f64, Vec<EqBand>) {
                 .trim_end_matches("db")
                 .trim();
             if let Ok(val) = num_str.parse::<f64>() {
-                preamp_db = val.clamp(-24.0, 6.0);
+                if val.is_finite() {
+                    preamp_db = val.clamp(-24.0, 6.0);
+                }
             }
             continue;
         }
@@ -140,19 +174,27 @@ pub fn parse_autoeq_txt(content: &str) -> (f64, Vec<EqBand>) {
             match tokens[i].to_ascii_uppercase().as_str() {
                 "FC" => {
                     if let Ok(v) = tokens[i + 1].parse::<f64>() {
-                        freq_hz = Some(v);
+                        if v.is_finite() {
+                            freq_hz = Some(v);
+                        }
                     }
                     i += 2;
                 }
                 "GAIN" => {
                     if let Ok(v) = tokens[i + 1].parse::<f64>() {
-                        gain_db = Some(v);
+                        if v.is_finite() {
+                            gain_db = Some(v);
+                        }
                     }
                     i += 2;
                 }
                 "Q" => {
                     if let Ok(v) = tokens[i + 1].parse::<f64>() {
-                        q = Some(v.max(0.1));
+                        if v.is_finite() {
+                            q = Some(v.max(0.1));
+                        } else {
+                            q = None;
+                        }
                     }
                     i += 2;
                 }
@@ -166,8 +208,8 @@ pub fn parse_autoeq_txt(content: &str) -> (f64, Vec<EqBand>) {
             if fc > 5.0 && gain.abs() > 1e-6 {
                 bands.push(EqBand {
                     freq_hz: fc,
-                    gain_db: gain.clamp(-24.0, 24.0),
-                    q: q_val.clamp(0.1, 20.0),
+                    gain_db: gain.clamp(EQ_MIN_GAIN_DB, EQ_MAX_GAIN_DB),
+                    q: q_val.clamp(EQ_MIN_Q, EQ_MAX_Q),
                     filter_type,
                 });
             }
@@ -243,7 +285,14 @@ pub fn build_mastering_tone_bands(
         }
     }
 
-    bands.extend_from_slice(autoeq_bands);
+    for b in autoeq_bands {
+        if b.freq_hz.is_finite() && b.freq_hz > 5.0 {
+            let norm = b.normalized();
+            if norm.gain_db.abs() > 1e-6 {
+                bands.push(norm);
+            }
+        }
+    }
     bands
 }
 
@@ -281,29 +330,33 @@ struct BiquadCoeffs {
 }
 
 impl BiquadCoeffs {
-    /// RBJ Audio EQ Cookbook biquad design in f64.
+    /// RBJ Audio EQ Cookbook biquad design in f64 (using Q for peaking and shelves).
     fn from_band(band: &EqBand, sample_rate: f64) -> Self {
-        let fc = band.freq_hz.clamp(10.0, sample_rate * 0.49);
-        let a = 10.0_f64.powf(band.gain_db / 40.0);
-        let w0 = 2.0 * PI * fc / sample_rate;
+        let sr = if sample_rate.is_finite() {
+            sample_rate.max(8000.0)
+        } else {
+            48000.0
+        };
+        let norm = band.normalized();
+        let fc = norm.freq_hz.clamp(10.0, sr * 0.49);
+        let gain_db = norm.gain_db;
+        let a = 10.0_f64.powf(gain_db / 40.0);
+        let w0 = 2.0 * PI * fc / sr;
         let cos_w0 = w0.cos();
         let sin_w0 = w0.sin();
-        let q = band.q.max(0.1);
+        let q = norm.q;
+        let alpha = sin_w0 / (2.0 * q);
 
         match band.filter_type {
-            FilterType::Peaking => {
-                let alpha = sin_w0 / (2.0 * q);
-                Self {
-                    b0: 1.0 + alpha * a,
-                    b1: -2.0 * cos_w0,
-                    b2: 1.0 - alpha * a,
-                    a0: 1.0 + alpha / a,
-                    a1: -2.0 * cos_w0,
-                    a2: 1.0 - alpha / a,
-                }
-            }
+            FilterType::Peaking => Self {
+                b0: 1.0 + alpha * a,
+                b1: -2.0 * cos_w0,
+                b2: 1.0 - alpha * a,
+                a0: 1.0 + alpha / a,
+                a1: -2.0 * cos_w0,
+                a2: 1.0 - alpha / a,
+            },
             FilterType::LowShelf => {
-                let alpha = sin_w0 / 2.0 * ((a + 1.0 / a) * (1.0 / q - 1.0) + 2.0).max(0.01).sqrt();
                 let sqrt_a2_alpha = 2.0 * a.sqrt() * alpha;
                 Self {
                     b0: a * ((a + 1.0) - (a - 1.0) * cos_w0 + sqrt_a2_alpha),
@@ -315,7 +368,6 @@ impl BiquadCoeffs {
                 }
             }
             FilterType::HighShelf => {
-                let alpha = sin_w0 / 2.0 * ((a + 1.0 / a) * (1.0 / q - 1.0) + 2.0).max(0.01).sqrt();
                 let sqrt_a2_alpha = 2.0 * a.sqrt() * alpha;
                 Self {
                     b0: a * ((a + 1.0) + (a - 1.0) * cos_w0 + sqrt_a2_alpha),
@@ -371,9 +423,14 @@ pub fn synthesize_linear_phase_fir(bands: &[EqBand], sample_rate: f64) -> Vec<f6
         return ir;
     }
 
+    let sr = if sample_rate.is_finite() {
+        sample_rate.max(8000.0)
+    } else {
+        48000.0
+    };
     let biquads: Vec<BiquadCoeffs> = bands
         .iter()
-        .map(|b| BiquadCoeffs::from_band(b, sample_rate))
+        .map(|b| BiquadCoeffs::from_band(b, sr))
         .collect();
 
     let n = FIR_TAPS;
@@ -769,5 +826,55 @@ Filter 4: ON HSC Fc 8000 Hz Gain -1.5 dB Q 0.8
             },
         ];
         assert!((estimate_auto_gain_db(&cut, 48000.0) - (-6.0)).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_parse_autoeq_rejects_non_finite_values() {
+        let sample = "\
+Preamp: NaN dB
+Filter 1: ON PK Fc inf Hz Gain 3.0 dB Q 1.0
+Filter 2: ON PK Fc 1000 Hz Gain NaN dB Q 1.0
+Filter 3: ON PK Fc 1000 Hz Gain 3.0 dB Q NaN
+Filter 4: ON PK Fc 1000 Hz Gain 3.0 dB Q inf
+Filter 5: ON LSC Fc 100 Hz Gain 2.0 dB Q 0.71
+";
+        let (preamp, bands) = parse_autoeq_txt(sample);
+        assert!(preamp.is_finite() && (preamp - (-1.0)).abs() < 1e-9);
+        assert_eq!(bands.len(), 1, "Expected only valid finite band, got {bands:?}");
+        assert!((bands[0].freq_hz - 100.0).abs() < 1e-6);
+    }
+
+    #[test]
+    fn test_high_q_shelf_stability() {
+        let bands = vec![
+            EqBand {
+                freq_hz: 85.0,
+                gain_db: 24.0,
+                q: 2.0,
+                filter_type: FilterType::LowShelf,
+            },
+            EqBand {
+                freq_hz: 9500.0,
+                gain_db: 24.0,
+                q: 2.0,
+                filter_type: FilterType::HighShelf,
+            },
+        ];
+        // Tiny sample rate must clamp safely instead of panicking in f64::clamp
+        let ir = synthesize_linear_phase_fir(&bands, 10.0);
+        assert_eq!(ir.len(), FIR_TAPS);
+        assert!(ir.iter().all(|v| v.is_finite()));
+
+        // Verify true-Q shelf (Q=2.0, +24 dB => ~28.0 dB resonant peak, not the ~44 dB Q=10 spike
+        // produced when substituting Q into RBJ slope S and clamping at 0.01).
+        let bq = BiquadCoeffs::from_band(&bands[0], 48000.0);
+        let peak_mag = (0..=512)
+            .map(|k| bq.magnitude_at(PI * (k as f64) / 512.0))
+            .fold(0.0_f64, f64::max);
+        let peak_db = 20.0 * peak_mag.log10();
+        assert!(
+            peak_db.is_finite() && peak_db < 29.0,
+            "Unexpected high-Q LowShelf spike: {peak_db:.2} dB"
+        );
     }
 }
