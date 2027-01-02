@@ -67,7 +67,8 @@
 <summary><strong>Thông số DSP, độ trễ & lưu ý vận hành</strong></summary>
 
 - **3-Band Mastering (`Linear-Phase FIR 4096 taps`):** `BASS` 85 Hz (Low-Shelf, Q 0.71) · `VOCAL` 2.2 kHz (Peaking, Q 0.90) · `TREBLE` 9.5 kHz (High-Shelf, Q 0.71) · hỗ trợ chồng AutoEq `.txt`.
-- **Độ trễ cố định (Zero-Gap Crossfade 20 ms):** Chế độ DSP live giữ độ trễ cố định ~**87,6 ms** ở 48 kHz (`4205` mẫu, kể cả khi tắt FIR/Limiter) để bật/tắt trực tiếp không gây hụt âm, lặp mẫu hay lệch pha khi đi qua mốc `85%` Loudness. Cân nhắc khi dùng cho game/video nhạy độ trễ.
+- **Độ trễ cố định (Zero-Gap Crossfade 20 ms):** Chế độ DSP live giữ độ trễ cố định ~**55,6 ms** ở 48 kHz (`2669` mẫu, kể cả khi tắt FIR/Limiter) để bật/tắt trực tiếp không gây hụt âm, lặp mẫu hay lệch pha khi đi qua mốc `85%` Loudness.
+- **Dự trữ chống đứt tiếng:** Cả Tab 1 và Mode D1/D2 luôn giữ sẵn khoảng **120 ms** âm thanh trong hàng chờ của card, nên máy khựng trong chốc lát không làm đứt tiếng. Riêng Tab 1, nếu máy khựng lâu hơn mức đó thì phần dự trữ tự tăng (tối đa 240 ms) cho đến khi tắt Tab 1. Tổng độ trễ của Tab 1 vì vậy khoảng **0,18 giây**. Cân nhắc khi dùng cho game/video nhạy độ trễ.
 - **Resampler & Limiter:** `rubato::FftFixedIn<f64>` (pass-through khi trùng sample rate, tự chặn tỷ lệ vượt ngân sách bộ nhớ) · BS.1770-4 True-Peak Limiter `8×24` polyphase sinc + lookahead hold envelope (`-0.3 dBTP`) · TPDF Dither áp dụng đúng 1 lần tại bước lượng tử hóa cuối (`2^(N-1)`).
 - **Chuyển D1 ↔ D2 khi đang phát:** App mở lại phiên WASAPI Exclusive tại vị trí hiện tại (không zero-gap) để tái đàm phán đúng định dạng phần cứng.
 - **Định dạng Mode D:** Mode D1 khóa đúng sample rate gốc và không cắt cụt bit-depth (`16 → 16/24/32`, `24 → 24/32`, `32 → 32`); Mode D2 giữ nguyên đường `f64`, tự fallback `[192, 176.4, 96, 88.2, 48, 44.1] kHz` khi DAC không hỗ trợ rate gốc.
@@ -94,7 +95,7 @@ pure-audio/
 └── src/
     ├── main.rs              # Điểm vào ứng dụng & CLI --probe
     ├── ui.rs                # Giao diện Windows 11 Fluent Dark (eframe/egui)
-    ├── audio/               # devices.rs (APO, IPolicyConfig), wasapi_engine.rs
+    ├── audio/               # devices.rs (APO, IPolicyConfig), wasapi_engine.rs, loopback_feed.rs
     ├── dsp/                 # mod.rs, fir_eq.rs, resampler.rs, crossfeed.rs, limiter.rs, spectrum.rs
     └── player/              # mod.rs, decoder.rs (Symphonia), engine.rs (D1 / D2)
 ```

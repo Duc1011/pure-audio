@@ -1,10 +1,10 @@
 use crate::audio::devices::{get_endpoint_volume, ComScope};
 use crate::audio::wasapi_engine::{
     ensure_workers_idle, finish_worker, init_exclusive_render_exact, open_device_by_id_pub,
-    retire_worker, NegotiatedFormat, ProAudioGuard,
+    retire_worker, AudioError, ExclusiveOutput, NegotiatedFormat, ProAudioGuard, LOOK_INTERVAL,
 };
 use crate::dsp::spectrum::{SpectrumAnalyzer, SPECTRUM_BINS};
-use crate::dsp::{DspPipeline, SharedDspControl};
+use crate::dsp::{AudioTelemetry, DspPipeline, SampleQuantization, SharedDspControl};
 use crate::player::decoder::{
     is_track_bit_perfect_eligible, pack_bit_perfect_pcm, sanitize_seek_target, TrackDecoder,
 };
@@ -17,14 +17,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::Duration;
-use windows::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
-use windows::Win32::Media::Audio::{IAudioClient, IAudioRenderClient};
-use windows::Win32::System::Threading::WaitForSingleObject;
 
-const MAX_CONSECUTIVE_WAIT_TIMEOUTS: u32 = 10;
 const NO_GEN: u64 = u64::MAX;
-const DRAIN_INITIAL_BLOCKS: u8 = 2;
-const DRAIN_MAX_EXTRA_BLOCKS: u8 = 4;
+/// Music kept ready in the card's queue, so nobody hears it when the render thread is held up.
+const MUSIC_QUEUE_MS: usize = 120;
+/// Silence does not need that much. The music comes back sooner after a pause or a seek.
+const SILENCE_QUEUE_MS: usize = 40;
 const D1_VOLUME_ESCALATION_TOLERANCE: f32 = 0.005;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -185,99 +183,6 @@ fn format_rate_khz(rate: u32) -> String {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct DrainState {
-    active: bool,
-    remaining_blocks: u8,
-    extra_blocks: u8,
-}
-
-impl DrainState {
-    fn inactive() -> Self {
-        Self {
-            active: false,
-            remaining_blocks: 0,
-            extra_blocks: 0,
-        }
-    }
-
-    fn begin(&mut self) {
-        self.active = true;
-        self.remaining_blocks = DRAIN_INITIAL_BLOCKS;
-        self.extra_blocks = 0;
-    }
-
-    fn reset(&mut self) {
-        *self = Self::inactive();
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum WaitOutcome {
-    Ready,
-    Continue,
-    FatalTimeout,
-    FatalWaitError,
-}
-
-fn handle_wait_result(
-    wait_code: u32,
-    consecutive_timeouts: &mut u32,
-    max_timeouts: u32,
-) -> WaitOutcome {
-    if wait_code == WAIT_OBJECT_0.0 {
-        *consecutive_timeouts = 0;
-        WaitOutcome::Ready
-    } else if wait_code == WAIT_TIMEOUT.0 {
-        // Pause and drain still submit silence to a running client. A missing
-        // event means the device stalled even when no music is being rendered.
-        *consecutive_timeouts = consecutive_timeouts.saturating_add(1);
-        if *consecutive_timeouts >= max_timeouts {
-            return WaitOutcome::FatalTimeout;
-        }
-        WaitOutcome::Continue
-    } else {
-        WaitOutcome::FatalWaitError
-    }
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-enum DrainStep {
-    KeepDraining,
-    Finished,
-    FatalPaddingError(String),
-}
-
-fn step_drain_after_release(
-    drain: &mut DrainState,
-    padding_res: Result<u32, String>,
-) -> DrainStep {
-    let padding = match padding_res {
-        Ok(p) => p,
-        Err(e) => {
-            drain.reset();
-            return DrainStep::FatalPaddingError(e);
-        }
-    };
-
-    if drain.remaining_blocks > 0 {
-        drain.remaining_blocks -= 1;
-        if drain.remaining_blocks == 0 && padding == 0 {
-            drain.reset();
-            return DrainStep::Finished;
-        }
-        return DrainStep::KeepDraining;
-    }
-
-    drain.extra_blocks = drain.extra_blocks.saturating_add(1);
-    if padding == 0 || drain.extra_blocks >= DRAIN_MAX_EXTRA_BLOCKS {
-        drain.reset();
-        DrainStep::Finished
-    } else {
-        DrainStep::KeepDraining
-    }
-}
-
 fn store_eof_if_current(shared: &EngineShared, dec_gen: u64) {
     if shared.seek_gen.load(Ordering::Acquire) == dec_gen {
         shared.eof_gen.store(dec_gen, Ordering::Release);
@@ -296,53 +201,6 @@ fn compute_prebuffer_samples(rate: u32, block_samples: usize, rb_cap: usize) -> 
     raw.min(max_prebuffer)
 }
 
-struct ExclusiveSessionGuard {
-    client: Option<IAudioClient>,
-    event: Option<windows::Win32::Foundation::HANDLE>,
-    started: bool,
-}
-
-impl ExclusiveSessionGuard {
-    fn new(client: IAudioClient, event: windows::Win32::Foundation::HANDLE) -> Self {
-        Self {
-            client: Some(client),
-            event: Some(event),
-            started: false,
-        }
-    }
-
-    fn client(&self) -> &IAudioClient {
-        self.client.as_ref().expect("exclusive client active")
-    }
-
-    fn event(&self) -> windows::Win32::Foundation::HANDLE {
-        self.event.expect("exclusive event active")
-    }
-
-    fn mark_started(&mut self) {
-        self.started = true;
-    }
-}
-
-impl Drop for ExclusiveSessionGuard {
-    fn drop(&mut self) {
-        if self.started {
-            if let Some(ref c) = self.client {
-                unsafe {
-                    let _ = c.Stop();
-                }
-            }
-        }
-        // Release IAudioClient before closing the event handle it references.
-        self.client.take();
-        if let Some(ev) = self.event.take() {
-            unsafe {
-                let _ = CloseHandle(ev);
-            }
-        }
-    }
-}
-
 struct EngineShared {
     stop_flag: AtomicBool,
     paused: AtomicBool,
@@ -355,6 +213,8 @@ struct EngineShared {
     render_flushed_gen: AtomicU64,
     origin_frames: AtomicU64,
     rendered_since_origin: AtomicU64,
+    /// Music that the card still has in its queue.
+    queued_frames: AtomicU64,
     dsp_latency_frames: AtomicU64,
     dropped_events: std::sync::atomic::AtomicU32,
     last_error: Mutex<Option<String>>,
@@ -374,6 +234,7 @@ impl EngineShared {
             render_flushed_gen: AtomicU64::new(0),
             origin_frames: AtomicU64::new(initial_origin_frames),
             rendered_since_origin: AtomicU64::new(0),
+            queued_frames: AtomicU64::new(0),
             dsp_latency_frames: AtomicU64::new(0),
             dropped_events: std::sync::atomic::AtomicU32::new(0),
             last_error: Mutex::new(None),
@@ -481,9 +342,8 @@ impl DirectPlayerEngine {
 
         dsp_control.telemetry.reset();
 
-        // ~500ms ring buffer of interleaved stereo samples
-        let rb_cap = ((track.sample_rate.max(48_000) as usize) * 2) / 2;
-        let rb_cap = (rb_cap.max(32_768)) & !1;
+        // Interleaved stereo samples for 2 s, because a busy disk can hold the decoder up for a while.
+        let rb_cap = track.sample_rate.max(48_000) as usize * 2 * 2;
 
         let (dec_prod, ren_cons) = match mode {
             DirectPlayMode::BitPerfect => {
@@ -508,7 +368,7 @@ impl DirectPlayerEngine {
         let (ren_ready_tx, ren_ready_rx) =
             std::sync::mpsc::channel::<Result<NegotiatedFormat, String>>();
 
-        // 4. Spawn Render Thread (event-driven WASAPI Exclusive + MMCSS Pro Audio)
+        // 4. Spawn Render Thread (WASAPI Exclusive + MMCSS Pro Audio)
         let shared_ren = Arc::clone(&shared);
         let dsp_ren = Arc::clone(&dsp_control);
         let dev_id = device_id.to_string();
@@ -517,162 +377,67 @@ impl DirectPlayerEngine {
         let ren_spawn = thread::Builder::new()
             .name("pureaudio-direct-render".into())
             .spawn(move || {
-                let _com = match ComScope::new() {
-                    Ok(c) => c,
-                    Err(e) => {
-                        let _ = ren_ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let _mmcss = ProAudioGuard::acquire();
+                let run = || -> Result<(), String> {
+                    let _com = ComScope::new()?;
+                    let _mmcss = ProAudioGuard::acquire();
+                    let mut output = init_exclusive_render_exact(
+                        &open_device_by_id_pub(&dev_id)?,
+                        src_rate,
+                        min_valid_bits,
+                        allow_rate_fallback,
+                    )?;
+                    let fmt = output.format.clone();
 
-                let dev = match open_device_by_id_pub(&dev_id) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        let _ = ren_ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-
-                let (client, fmt, ev_opt) = match init_exclusive_render_exact(
-                    &dev,
-                    src_rate,
-                    min_valid_bits,
-                    allow_rate_fallback,
-                ) {
-                    Ok(v) => v,
-                    Err(e) => {
-                        let _ = ren_ready_tx.send(Err(e));
-                        return;
-                    }
-                };
-                let Some(ev) = ev_opt else {
-                    let _ = ren_ready_tx.send(Err("Missing exclusive event handle".to_string()));
-                    return;
-                };
-                let mut session = ExclusiveSessionGuard::new(client, ev);
-
-                if mode == DirectPlayMode::BitPerfect {
-                    let mut probe_dst = [0u8; 8];
-                    let probe_src = [0i32; 2];
-                    if let Err(e) =
-                        pack_bit_perfect_pcm(&probe_src, pack_bits, fmt.quant, &mut probe_dst)
-                    {
-                        let _ = ren_ready_tx.send(Err(e));
-                        return;
-                    }
-                    let bp_ok = is_track_bit_perfect_eligible(
-                        &track_for_bp,
-                        is_float_source,
-                        fmt.sample_rate,
-                        fmt.valid_bits,
-                        pack_bits,
-                    );
+                    let bp_ok = mode == DirectPlayMode::BitPerfect && {
+                        pack_bit_perfect_pcm(&[0i32; 2], pack_bits, fmt.quant, &mut [0u8; 8])?;
+                        is_track_bit_perfect_eligible(
+                            &track_for_bp,
+                            is_float_source,
+                            fmt.sample_rate,
+                            fmt.valid_bits,
+                            pack_bits,
+                        )
+                    };
                     shared_ren
                         .bit_perfect_intact
                         .store(bp_ok, Ordering::Release);
-                } else {
+
+                    // Set initial origin frame count in output sample rate domain before playing.
+                    let origin_out = (initial_secs * (fmt.sample_rate as f64)).round() as u64;
+                    shared_ren.origin_frames.store(origin_out, Ordering::Release);
                     shared_ren
-                        .bit_perfect_intact
-                        .store(false, Ordering::Release);
-                }
+                        .rendered_since_origin
+                        .store(0, Ordering::Release);
 
-                // Set initial origin frame count in output sample rate domain BEFORE client.Start().
-                let origin_out = (initial_secs * (fmt.sample_rate as f64)).round() as u64;
-                shared_ren.origin_frames.store(origin_out, Ordering::Release);
-                shared_ren
-                    .rendered_since_origin
-                    .store(0, Ordering::Release);
-
-                let render_client: IAudioRenderClient = match unsafe { session.client().GetService() } {
-                    Ok(rc) => rc,
-                    Err(e) => {
-                        let _ = ren_ready_tx
-                            .send(Err(format!("GetService(IAudioRenderClient) failed: {e}")));
-                        return;
-                    }
-                };
-
-                // For DirectDsp, construct the DSP pipeline BEFORE starting WASAPI Exclusive
-                // so unsafe SRC ratios (e.g. crafted 1 Hz -> 48/192 kHz) fail cleanly before
-                // allocating or starting hardware playback.
-                let direct_dsp_state = if mode == DirectPlayMode::DirectDsp {
-                    let (initial_settings, last_dsp_ver) = dsp_ren.snapshot_blocking();
-                    match DspPipeline::try_new_fixed_latency(
-                        src_rate,
-                        fmt.sample_rate,
-                        &initial_settings,
-                    ) {
-                        Ok(dsp) => Some((dsp, last_dsp_ver)),
-                        Err(e) => {
-                            let _ = ren_ready_tx.send(Err(e));
-                            return;
+                    // Build the source BEFORE starting the card, so unsafe SRC ratios (e.g. crafted
+                    // 1 Hz -> 48/192 kHz) fail cleanly.
+                    let mut source: Box<dyn BlockSource> = match ren_cons {
+                        RenderRingCons::Int(ring) => {
+                            Box::new(BitPerfectSource::new(ring, &fmt, rb_cap, pack_bits))
                         }
-                    }
-                } else {
-                    None
-                };
-
-                unsafe {
-                    if let Ok(ptr) = render_client.GetBuffer(fmt.buffer_frames) {
-                        let bytes = (fmt.buffer_frames as usize)
-                            * 2
-                            * ((fmt.bits_per_container / 8) as usize);
-                        std::ptr::write_bytes(ptr, 0, bytes);
-                        if let Err(e) = render_client.ReleaseBuffer(fmt.buffer_frames, 0) {
-                            let _ = ren_ready_tx
-                                .send(Err(format!("Initial ReleaseBuffer failed: {e}")));
-                            return;
+                        RenderRingCons::Float(ring) => {
+                            let source =
+                                DspSource::new(ring, src_rate, &fmt, rb_cap, Arc::clone(&dsp_ren))?;
+                            shared_ren
+                                .dsp_latency_frames
+                                .store(source.dsp.latency_samples() as u64, Ordering::Release);
+                            Box::new(source)
                         }
-                    } else {
-                        let _ = ren_ready_tx.send(Err("Initial GetBuffer failed".to_string()));
-                        return;
-                    }
+                    };
                     if shared_ren.stop_flag.load(Ordering::Acquire) {
-                        return;
+                        return Ok(());
                     }
-                    if let Err(e) = session.client().Start() {
-                        let _ = ren_ready_tx.send(Err(format!("Exclusive Start failed: {e}")));
-                        return;
-                    }
+                    output.start()?;
+                    let _ = ren_ready_tx.send(Ok(fmt));
+                    run_render_loop(&mut output, source.as_mut(), &shared_ren, &dsp_ren.telemetry)
+                        .map_err(|e| format!("Lỗi thiết bị xuất WASAPI Exclusive: {e}"))
+                };
+                if let Err(e) = run() {
+                    shared_ren.set_error(e.clone());
+                    shared_ren.stop_flag.store(true, Ordering::Release);
+                    // Only heard while the start is still waiting for this thread.
+                    let _ = ren_ready_tx.send(Err(e));
                 }
-                session.mark_started();
-
-                let _ = ren_ready_tx.send(Ok(fmt.clone()));
-
-                match ren_cons {
-                    RenderRingCons::Int(cons) => {
-                        run_bit_perfect_render_loop(
-                            cons,
-                            session.client(),
-                            &render_client,
-                            session.event(),
-                            &fmt,
-                            rb_cap,
-                            pack_bits,
-                            &shared_ren,
-                            &dsp_ren,
-                        );
-                    }
-                    RenderRingCons::Float(cons) => {
-                        let (dsp, last_dsp_ver) = direct_dsp_state
-                            .expect("DirectDsp pipeline must be initialized before start");
-                        run_direct_dsp_render_loop(
-                            cons,
-                            session.client(),
-                            &render_client,
-                            session.event(),
-                            src_rate,
-                            &fmt,
-                            rb_cap,
-                            dsp,
-                            last_dsp_ver,
-                            &shared_ren,
-                            &dsp_ren,
-                        );
-                    }
-                }
-                // `session` Drop stops the client, drops IAudioClient, and closes `ev`.
             });
 
         let render_thread = ren_spawn
@@ -781,7 +546,8 @@ impl DirectPlayerEngine {
         let out_rate = self.negotiated_format.sample_rate.max(1) as f64;
         let origin = self.shared.origin_frames.load(Ordering::Acquire);
         let rendered = self.shared.rendered_since_origin.load(Ordering::Acquire);
-        let latency = self.shared.dsp_latency_frames.load(Ordering::Acquire);
+        let latency = self.shared.dsp_latency_frames.load(Ordering::Acquire)
+            + self.shared.queued_frames.load(Ordering::Acquire);
         let eff_frames = origin.saturating_add(rendered.saturating_sub(latency));
         let pos = (eff_frames as f64) / out_rate;
         let position_secs = if self.track.duration_secs > 0.0 {
@@ -1049,464 +815,394 @@ fn run_decoder_loop(decoder: TrackDecoder, prod: DecoderRingProd, shared: &Engin
     run_decoder_loop_with(&mut driver, shared);
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_bit_perfect_render_loop(
-    mut cons: ringbuf::HeapCons<i32>,
-    client: &IAudioClient,
-    render_client: &IAudioRenderClient,
-    ev: windows::Win32::Foundation::HANDLE,
-    fmt: &NegotiatedFormat,
-    rb_cap: usize,
+/// What became of a block that the card needs.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Fill {
+    /// It is full. So many of its frames are music, the rest is the silence after the track.
+    Music(usize),
+    /// Not enough has been decoded yet.
+    Wait,
+    /// The whole track has been handed out.
+    End,
+}
+
+/// Turns decoded samples into blocks for the card.
+trait BlockSource {
+    /// Forgets everything from before a seek.
+    fn clear(&mut self);
+    /// Whether enough has been decoded to start playing.
+    fn is_ready(&self) -> bool;
+    /// Fills one block. With `eof`, the decoder has delivered everything.
+    fn fill(
+        &mut self,
+        eof: bool,
+        block: &mut [u8],
+        shared: &EngineShared,
+        telemetry: &AudioTelemetry,
+    ) -> Fill;
+}
+
+/// D1: packs the decoded integers into the card's format without changing them.
+struct BitPerfectSource {
+    ring: ringbuf::HeapCons<i32>,
+    prebuffer: usize,
     pack_bits: u16,
-    shared: &EngineShared,
-    dsp_ctrl: &SharedDspControl,
-) {
-    let block_frames = fmt.buffer_frames as usize;
-    let block_samples = block_frames * 2;
-    let bytes_per_frame = 2 * ((fmt.bits_per_container / 8) as usize);
-    let prebuffer_samples = compute_prebuffer_samples(fmt.sample_rate, block_samples, rb_cap);
+    quant: SampleQuantization,
+    samples: Vec<i32>,
+    meter_l: Vec<f64>,
+    meter_r: Vec<f64>,
+    spectrum: SpectrumAnalyzer,
+}
 
-    let inv_scale = match pack_bits {
-        16 => 1.0_f64 / 32_768.0,
-        24 => 1.0_f64 / 8_388_608.0,
-        _ => 1.0_f64 / 2_147_483_648.0,
-    };
-
-    // Pre-allocate ALL scratch buffers before entering the real-time render loop (zero allocs).
-    let mut in_i32 = vec![0i32; block_samples];
-    let mut tel_l = vec![0.0_f64; block_frames];
-    let mut tel_r = vec![0.0_f64; block_frames];
-    let mut spectrum = SpectrumAnalyzer::new(fmt.sample_rate as f64);
-    let mut spectrum_bins = [0.0_f32; SPECTRUM_BINS];
-
-    let mut ren_gen = 0u64;
-    let mut primed = false;
-    let mut drain = DrainState::inactive();
-    let mut consecutive_timeouts = 0u32;
-
-    while !shared.stop_flag.load(Ordering::Acquire) {
-        let wait = unsafe { WaitForSingleObject(ev, 200) };
-        if shared.stop_flag.load(Ordering::Acquire) {
-            break;
+impl BitPerfectSource {
+    fn new(
+        ring: ringbuf::HeapCons<i32>,
+        fmt: &NegotiatedFormat,
+        rb_cap: usize,
+        pack_bits: u16,
+    ) -> Self {
+        let frames = fmt.block_frames();
+        Self {
+            ring,
+            prebuffer: compute_prebuffer_samples(fmt.sample_rate, frames * 2, rb_cap),
+            pack_bits,
+            quant: fmt.quant,
+            samples: vec![0; frames * 2],
+            meter_l: vec![0.0; frames],
+            meter_r: vec![0.0; frames],
+            spectrum: SpectrumAnalyzer::new(fmt.sample_rate as f64),
         }
-        match handle_wait_result(
-            wait.0,
-            &mut consecutive_timeouts,
-            MAX_CONSECUTIVE_WAIT_TIMEOUTS,
-        ) {
-            WaitOutcome::Ready => {}
-            WaitOutcome::Continue => continue,
-            WaitOutcome::FatalTimeout => {
-                shared.set_error(
-                    "Lỗi thiết bị xuất WASAPI Exclusive: hết thời gian chờ tín hiệu (timeout)."
-                        .to_string(),
-                );
-                shared.stop_flag.store(true, Ordering::Release);
-                break;
-            }
-            WaitOutcome::FatalWaitError => {
-                shared.set_error(format!(
-                    "Lỗi thiết bị xuất WASAPI Exclusive: WaitForSingleObject trả về 0x{:08X}",
-                    wait.0
-                ));
-                shared.stop_flag.store(true, Ordering::Release);
-                break;
-            }
-        }
+    }
 
-        // Phase 2 of 2-phase seek handshake: wait for decoder ack BEFORE clearing ringbuf.
-        let req_gen = shared.seek_gen.load(Ordering::Acquire);
-        let mut seeking_wait = false;
-        if req_gen != ren_gen {
-            if shared.decoder_acked_gen.load(Ordering::Acquire) >= req_gen {
-                cons.clear();
-                primed = false;
-                drain.reset();
-                shared
-                    .rendered_since_origin
-                    .store(0, Ordering::Release);
-                ren_gen = req_gen;
-                shared.render_flushed_gen.store(ren_gen, Ordering::Release);
-            } else {
-                seeking_wait = true;
-            }
-        }
-
-        let paused = shared.paused.load(Ordering::Acquire);
-        let ended = shared.ended_gen.load(Ordering::Acquire) == ren_gen;
-        let eof = shared.eof_gen.load(Ordering::Acquire) == ren_gen;
-
-        let ptr = match unsafe { render_client.GetBuffer(fmt.buffer_frames) } {
-            Ok(p) => p,
-            Err(e) => {
-                shared.set_error(format!(
-                    "Lỗi thiết bị xuất WASAPI Exclusive: GetBuffer thất bại ({e})"
-                ));
-                shared.stop_flag.store(true, Ordering::Release);
-                break;
-            }
+    /// Read-only telemetry (VU + FFT spectrum). The output bytes are never touched.
+    fn update_meters(&mut self, telemetry: &AudioTelemetry) {
+        let scale = match self.pack_bits {
+            16 => 1.0 / 32_768.0,
+            24 => 1.0 / 8_388_608.0,
+            _ => 1.0 / 2_147_483_648.0,
         };
-        let dst_bytes =
-            unsafe { std::slice::from_raw_parts_mut(ptr, block_frames * bytes_per_frame) };
-
-        let mut entered_draining_now = false;
-
-        if seeking_wait || paused || ended || drain.active {
-            dst_bytes.fill(0);
-            dsp_ctrl.telemetry.update(0.0, 0.0, 0.0, 0.0);
-        } else {
-            if !primed && (cons.occupied_len() >= prebuffer_samples || eof) {
-                primed = true;
-            }
-
-            let avail = cons.occupied_len();
-            if primed && (avail >= block_samples || (eof && avail >= 2)) {
-                let take = avail.min(block_samples) & !1;
-                if take < block_samples {
-                    in_i32.fill(0);
-                }
-                let popped = cons.pop_slice(&mut in_i32[..take]);
-                let popped_frames = popped / 2;
-
-                // Bit-exact integer pack directly into WASAPI Exclusive buffer!
-                if let Err(e) = pack_bit_perfect_pcm(&in_i32, pack_bits, fmt.quant, dst_bytes) {
-                    shared.add_dropped_events(1);
-                    shared.invalidate_bit_perfect();
-                    shared.set_error(e);
-                    dst_bytes.fill(0);
-                    dsp_ctrl.telemetry.update(0.0, 0.0, 0.0, 0.0);
-                } else {
-                    // Read-only telemetry (VU + FFT spectrum) — output bytes are NEVER touched!
-                    let mut peak_l = 0.0_f64;
-                    let mut peak_r = 0.0_f64;
-                    let mut sum_sq_l = 0.0_f64;
-                    let mut sum_sq_r = 0.0_f64;
-                    for i in 0..block_frames {
-                        let l = (in_i32[i * 2] as f64) * inv_scale;
-                        let r = (in_i32[i * 2 + 1] as f64) * inv_scale;
-                        tel_l[i] = l;
-                        tel_r[i] = r;
-                        peak_l = peak_l.max(l.abs());
-                        peak_r = peak_r.max(r.abs());
-                        sum_sq_l += l * l;
-                        sum_sq_r += r * r;
-                    }
-                    let inv_n = 1.0 / (block_frames.max(1) as f64);
-                    dsp_ctrl.telemetry.update(
-                        peak_l as f32,
-                        peak_r as f32,
-                        (sum_sq_l * inv_n).sqrt() as f32,
-                        (sum_sq_r * inv_n).sqrt() as f32,
-                    );
-                    if spectrum.push_stereo(&tel_l, &tel_r, &mut spectrum_bins) {
-                        dsp_ctrl.telemetry.update_spectrum(&spectrum_bins);
-                    }
-                }
-
-                shared
-                    .rendered_since_origin
-                    .fetch_add(popped_frames as u64, Ordering::Relaxed);
-
-                if eof && cons.occupied_len() < 2 {
-                    entered_draining_now = true;
-                }
-            } else if eof && avail < 2 {
-                dst_bytes.fill(0);
-                dsp_ctrl.telemetry.update(0.0, 0.0, 0.0, 0.0);
-                entered_draining_now = true;
-            } else {
-                if primed {
-                    shared.invalidate_bit_perfect();
-                    dsp_ctrl.telemetry.inc_xrun();
-                    dsp_ctrl
-                        .telemetry
-                        .add_inserted_silence_frames(block_frames as u32);
-                }
-                dst_bytes.fill(0);
-                dsp_ctrl.telemetry.update(0.0, 0.0, 0.0, 0.0);
-            }
+        for i in 0..self.meter_l.len() {
+            self.meter_l[i] = (self.samples[i * 2] as f64) * scale;
+            self.meter_r[i] = (self.samples[i * 2 + 1] as f64) * scale;
         }
-
-        if let Err(e) = unsafe { render_client.ReleaseBuffer(fmt.buffer_frames, 0) } {
-            shared.set_error(format!(
-                "Lỗi thiết bị xuất WASAPI Exclusive: ReleaseBuffer thất bại ({e})"
-            ));
-            shared.stop_flag.store(true, Ordering::Release);
-            break;
-        }
-
-        // Only advance drain/ended AFTER ReleaseBuffer succeeds so the final block plays cleanly.
-        if entered_draining_now {
-            drain.begin();
-        } else if drain.active && !seeking_wait && !paused && !ended {
-            let pad_res = unsafe { client.GetCurrentPadding() }
-                .map_err(|e| format!("GetCurrentPadding thất bại ({e})"));
-            match step_drain_after_release(&mut drain, pad_res) {
-                DrainStep::KeepDraining => {}
-                DrainStep::Finished => {
-                    store_ended_if_current(shared, ren_gen);
-                }
-                DrainStep::FatalPaddingError(e) => {
-                    shared.set_error(format!("Lỗi thiết bị xuất WASAPI Exclusive: {e}"));
-                    shared.stop_flag.store(true, Ordering::Release);
-                    break;
-                }
-            }
+        let peak = |side: &[f64]| side.iter().fold(0.0_f64, |m, v| m.max(v.abs())) as f32;
+        let rms = |side: &[f64]| {
+            (side.iter().map(|v| v * v).sum::<f64>() / (side.len().max(1) as f64)).sqrt() as f32
+        };
+        let (l, r) = (&self.meter_l, &self.meter_r);
+        telemetry.update(peak(l), peak(r), rms(l), rms(r));
+        let mut bins = [0.0_f32; SPECTRUM_BINS];
+        if self.spectrum.push_stereo(l, r, &mut bins) {
+            telemetry.update_spectrum(&bins);
         }
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-fn run_direct_dsp_render_loop(
-    mut cons: ringbuf::HeapCons<f64>,
-    client: &IAudioClient,
-    render_client: &IAudioRenderClient,
-    ev: windows::Win32::Foundation::HANDLE,
-    src_rate: u32,
-    fmt: &NegotiatedFormat,
-    rb_cap: usize,
-    mut dsp: DspPipeline,
-    mut last_dsp_ver: u64,
-    shared: &EngineShared,
-    dsp_ctrl: &SharedDspControl,
-) {
-    let block_frames = fmt.buffer_frames as usize;
-    let bytes_per_frame = 2 * ((fmt.bits_per_container / 8) as usize);
-    let ratio = (src_rate as f64) / (fmt.sample_rate as f64);
-    let max_prebuffer = (rb_cap / 2).max(2) & !1;
-    let resamp_chunk_samples = dsp.resampler_input_frames_needed().saturating_mul(2);
-    let prebuffer_samples = compute_prebuffer_samples(src_rate, block_frames * 2, rb_cap)
-        .max(resamp_chunk_samples)
-        .min(max_prebuffer);
+impl BlockSource for BitPerfectSource {
+    fn clear(&mut self) {
+        self.ring.clear();
+    }
 
-    let mut last_resampler_errors = dsp.resampler_error_count();
-    shared
-        .dsp_latency_frames
-        .store(dsp.latency_samples() as u64, Ordering::Release);
+    fn is_ready(&self) -> bool {
+        self.ring.occupied_len() >= self.prebuffer
+    }
 
-    // Pre-allocate scratch buffers so steady-state processing performs zero heap allocations.
-    let mut in_scratch = vec![0.0_f64; block_frames * 8 + 1024];
-    let mut in_l_scratch = vec![0.0_f64; block_frames * 4 + 512];
-    let mut in_r_scratch = vec![0.0_f64; block_frames * 4 + 512];
-    let mut out_q_l: Vec<f64> = Vec::with_capacity(block_frames * 8 + 16_384);
-    let mut out_q_r: Vec<f64> = Vec::with_capacity(block_frames * 8 + 16_384);
-    let mut tail_pad_l = vec![0.0_f64; block_frames];
-    let mut tail_pad_r = vec![0.0_f64; block_frames];
-
-    let mut ren_gen = 0u64;
-    let mut primed = false;
-    let mut tail_flushed = false;
-    let mut drain = DrainState::inactive();
-    let mut consecutive_timeouts = 0u32;
-
-    while !shared.stop_flag.load(Ordering::Acquire) {
-        let wait = unsafe { WaitForSingleObject(ev, 200) };
-        if shared.stop_flag.load(Ordering::Acquire) {
-            break;
+    fn fill(
+        &mut self,
+        eof: bool,
+        block: &mut [u8],
+        shared: &EngineShared,
+        telemetry: &AudioTelemetry,
+    ) -> Fill {
+        let available = self.ring.occupied_len();
+        if available < self.samples.len() && !eof {
+            return Fill::Wait;
         }
-        match handle_wait_result(
-            wait.0,
-            &mut consecutive_timeouts,
-            MAX_CONSECUTIVE_WAIT_TIMEOUTS,
-        ) {
-            WaitOutcome::Ready => {}
-            WaitOutcome::Continue => continue,
-            WaitOutcome::FatalTimeout => {
-                shared.set_error(
-                    "Lỗi thiết bị xuất WASAPI Exclusive: hết thời gian chờ tín hiệu (timeout)."
-                        .to_string(),
-                );
-                shared.stop_flag.store(true, Ordering::Release);
-                break;
-            }
-            WaitOutcome::FatalWaitError => {
-                shared.set_error(format!(
-                    "Lỗi thiết bị xuất WASAPI Exclusive: WaitForSingleObject trả về 0x{:08X}",
-                    wait.0
-                ));
-                shared.stop_flag.store(true, Ordering::Release);
-                break;
-            }
+        let taken = available.min(self.samples.len()) & !1;
+        if taken == 0 {
+            return Fill::End;
         }
+        self.ring.pop_slice(&mut self.samples[..taken]);
+        self.samples[taken..].fill(0);
 
-        // Phase 2 of 2-phase seek handshake: wait for decoder ack BEFORE clearing ringbuf & resetting DSP.
-        let req_gen = shared.seek_gen.load(Ordering::Acquire);
-        let mut seeking_wait = false;
-        if req_gen != ren_gen {
-            if shared.decoder_acked_gen.load(Ordering::Acquire) >= req_gen {
-                cons.clear();
-                out_q_l.clear();
-                out_q_r.clear();
-                dsp.reset_state();
-                primed = false;
-                tail_flushed = false;
-                drain.reset();
-                shared
-                    .rendered_since_origin
-                    .store(0, Ordering::Release);
-                ren_gen = req_gen;
-                shared.render_flushed_gen.store(ren_gen, Ordering::Release);
-            } else {
-                seeking_wait = true;
-            }
-        }
-
-        if let Some(cfg) = dsp_ctrl.snapshot_if_changed(&mut last_dsp_ver) {
-            dsp.apply_settings(&cfg, false);
-        }
-
-        let paused = shared.paused.load(Ordering::Acquire);
-        let ended = shared.ended_gen.load(Ordering::Acquire) == ren_gen;
-        let eof = shared.eof_gen.load(Ordering::Acquire) == ren_gen;
-
-        let ptr = match unsafe { render_client.GetBuffer(fmt.buffer_frames) } {
-            Ok(p) => p,
-            Err(e) => {
-                shared.set_error(format!(
-                    "Lỗi thiết bị xuất WASAPI Exclusive: GetBuffer thất bại ({e})"
-                ));
-                shared.stop_flag.store(true, Ordering::Release);
-                break;
-            }
-        };
-        let dst_bytes =
-            unsafe { std::slice::from_raw_parts_mut(ptr, block_frames * bytes_per_frame) };
-
-        let mut entered_draining_now = false;
-
-        if seeking_wait || paused || ended || drain.active {
-            dst_bytes.fill(0);
-            dsp_ctrl.telemetry.update(0.0, 0.0, 0.0, 0.0);
+        // Bit-exact integer pack directly into the card's format!
+        if let Err(e) = pack_bit_perfect_pcm(&self.samples, self.pack_bits, self.quant, block) {
+            shared.add_dropped_events(1);
+            shared.invalidate_bit_perfect();
+            shared.set_error(e);
+            block.fill(0);
+            telemetry.clear_live_meters();
         } else {
-            if !primed && (cons.occupied_len() >= prebuffer_samples || eof) {
-                primed = true;
-            }
-
-            if primed {
-                let mut guard_iters = 0;
-                while out_q_l.len() < block_frames && guard_iters < 16 {
-                    guard_iters += 1;
-                    let avail = cons.occupied_len();
-                    if avail < 2 {
-                        break;
-                    }
-                    let deficit_out = block_frames - out_q_l.len();
-                    let max_in_frames = (in_scratch.len() / 2).min(in_l_scratch.len());
-                    let need_in_frames = crate::dsp::compute_pull_frames(
-                        deficit_out,
-                        ratio,
-                        dsp.resampler_input_frames_needed(),
-                        max_in_frames,
-                    );
-                    let want_samples = need_in_frames * 2;
-                    let take = avail.min(want_samples) & !1;
-                    if take == 0 {
-                        break;
-                    }
-                    let popped = cons.pop_slice(&mut in_scratch[..take]);
-                    let popped_frames = popped / 2;
-                    for i in 0..popped_frames {
-                        in_l_scratch[i] = in_scratch[i * 2];
-                        in_r_scratch[i] = in_scratch[i * 2 + 1];
-                    }
-                    let (pl, pr) = dsp.process_frames_f64(
-                        &in_l_scratch[..popped_frames],
-                        &in_r_scratch[..popped_frames],
-                        &dsp_ctrl.telemetry,
-                    );
-                    out_q_l.extend_from_slice(pl);
-                    out_q_r.extend_from_slice(pr);
-                    let cur_re = dsp.resampler_error_count();
-                    if cur_re > last_resampler_errors {
-                        shared.add_dropped_events((cur_re - last_resampler_errors) as u32);
-                        last_resampler_errors = cur_re;
-                    }
-                }
-
-                if eof && cons.occupied_len() < 2 && out_q_l.len() < block_frames && !tail_flushed {
-                    let (tl, tr) = dsp.flush_tail(&dsp_ctrl.telemetry);
-                    out_q_l.extend_from_slice(tl);
-                    out_q_r.extend_from_slice(tr);
-                    let cur_re = dsp.resampler_error_count();
-                    if cur_re > last_resampler_errors {
-                        shared.add_dropped_events((cur_re - last_resampler_errors) as u32);
-                        last_resampler_errors = cur_re;
-                    }
-                    tail_flushed = true;
-                }
-            }
-
-            if out_q_l.len() >= block_frames {
-                dsp.write_pcm_bytes(
-                    &out_q_l[..block_frames],
-                    &out_q_r[..block_frames],
-                    fmt.quant,
-                    dst_bytes,
-                );
-                out_q_l.drain(..block_frames);
-                out_q_r.drain(..block_frames);
-                shared
-                    .rendered_since_origin
-                    .fetch_add(block_frames as u64, Ordering::Relaxed);
-                if eof && tail_flushed && out_q_l.is_empty() {
-                    entered_draining_now = true;
-                }
-            } else if eof && tail_flushed && !out_q_l.is_empty() {
-                let n = out_q_l.len();
-                tail_pad_l.fill(0.0);
-                tail_pad_r.fill(0.0);
-                tail_pad_l[..n].copy_from_slice(&out_q_l[..n]);
-                tail_pad_r[..n].copy_from_slice(&out_q_r[..n]);
-                out_q_l.clear();
-                out_q_r.clear();
-                dsp.write_pcm_bytes(&tail_pad_l, &tail_pad_r, fmt.quant, dst_bytes);
-                shared
-                    .rendered_since_origin
-                    .fetch_add(n as u64, Ordering::Relaxed);
-                entered_draining_now = true;
-            } else if eof && tail_flushed && out_q_l.is_empty() {
-                dst_bytes.fill(0);
-                dsp_ctrl.telemetry.update(0.0, 0.0, 0.0, 0.0);
-                entered_draining_now = true;
-            } else {
-                if primed {
-                    dsp_ctrl.telemetry.inc_xrun();
-                    dsp_ctrl
-                        .telemetry
-                        .add_inserted_silence_frames(block_frames as u32);
-                }
-                dst_bytes.fill(0);
-                dsp_ctrl.telemetry.update(0.0, 0.0, 0.0, 0.0);
-            }
+            self.update_meters(telemetry);
         }
+        Fill::Music(taken / 2)
+    }
+}
 
-        if let Err(e) = unsafe { render_client.ReleaseBuffer(fmt.buffer_frames, 0) } {
-            shared.set_error(format!(
-                "Lỗi thiết bị xuất WASAPI Exclusive: ReleaseBuffer thất bại ({e})"
-            ));
-            shared.stop_flag.store(true, Ordering::Release);
-            break;
+/// D2: runs the decoded samples through the DSP.
+struct DspSource {
+    ring: ringbuf::HeapCons<f64>,
+    prebuffer: usize,
+    dsp: DspPipeline,
+    control: Arc<SharedDspControl>,
+    dsp_version: u64,
+    quant: SampleQuantization,
+    /// Input frames per output frame.
+    ratio: f64,
+    block_frames: usize,
+    input: Vec<f64>,
+    input_l: Vec<f64>,
+    input_r: Vec<f64>,
+    out_l: Vec<f64>,
+    out_r: Vec<f64>,
+    tail_flushed: bool,
+    resampler_errors: u64,
+}
+
+impl DspSource {
+    fn new(
+        ring: ringbuf::HeapCons<f64>,
+        src_rate: u32,
+        fmt: &NegotiatedFormat,
+        rb_cap: usize,
+        control: Arc<SharedDspControl>,
+    ) -> Result<Self, String> {
+        let (settings, dsp_version) = control.snapshot_blocking();
+        let dsp = DspPipeline::try_new_fixed_latency(src_rate, fmt.sample_rate, &settings)?;
+        let frames = fmt.block_frames();
+        let prebuffer = compute_prebuffer_samples(src_rate, frames * 2, rb_cap)
+            .max(dsp.resampler_input_frames_needed().saturating_mul(2))
+            .min((rb_cap / 2).max(2) & !1);
+        // Pre-allocate, so steady-state processing performs zero heap allocations.
+        let max_input_frames = frames * 4 + 512;
+        Ok(Self {
+            ring,
+            prebuffer,
+            resampler_errors: dsp.resampler_error_count(),
+            dsp,
+            control,
+            dsp_version,
+            quant: fmt.quant,
+            ratio: (src_rate as f64) / (fmt.sample_rate as f64),
+            block_frames: frames,
+            input: vec![0.0; max_input_frames * 2],
+            input_l: vec![0.0; max_input_frames],
+            input_r: vec![0.0; max_input_frames],
+            out_l: Vec::with_capacity(frames * 8 + 16_384),
+            out_r: Vec::with_capacity(frames * 8 + 16_384),
+            tail_flushed: false,
+        })
+    }
+
+    /// Processes the next piece of what has been decoded. `false`: there is nothing left.
+    fn process_more(&mut self, telemetry: &AudioTelemetry) -> bool {
+        let frames = crate::dsp::compute_pull_frames(
+            self.block_frames - self.out_l.len(),
+            self.ratio,
+            self.dsp.resampler_input_frames_needed(),
+            self.input_l.len(),
+        )
+        .min(self.ring.occupied_len() / 2);
+        if frames == 0 {
+            return false;
         }
+        self.ring.pop_slice(&mut self.input[..frames * 2]);
+        for i in 0..frames {
+            self.input_l[i] = self.input[i * 2];
+            self.input_r[i] = self.input[i * 2 + 1];
+        }
+        let (l, r) =
+            self.dsp
+                .process_frames_f64(&self.input_l[..frames], &self.input_r[..frames], telemetry);
+        self.out_l.extend_from_slice(l);
+        self.out_r.extend_from_slice(r);
+        true
+    }
+}
 
-        // Only advance drain/ended AFTER ReleaseBuffer succeeds so the final block plays cleanly.
-        if entered_draining_now {
-            drain.begin();
-        } else if drain.active && !seeking_wait && !paused && !ended {
-            let pad_res = unsafe { client.GetCurrentPadding() }
-                .map_err(|e| format!("GetCurrentPadding thất bại ({e})"));
-            match step_drain_after_release(&mut drain, pad_res) {
-                DrainStep::KeepDraining => {}
-                DrainStep::Finished => {
-                    store_ended_if_current(shared, ren_gen);
-                }
-                DrainStep::FatalPaddingError(e) => {
-                    shared.set_error(format!("Lỗi thiết bị xuất WASAPI Exclusive: {e}"));
-                    shared.stop_flag.store(true, Ordering::Release);
-                    break;
-                }
+impl BlockSource for DspSource {
+    fn clear(&mut self) {
+        self.ring.clear();
+        self.out_l.clear();
+        self.out_r.clear();
+        self.dsp.reset_state();
+        self.tail_flushed = false;
+    }
+
+    fn is_ready(&self) -> bool {
+        self.ring.occupied_len() >= self.prebuffer
+    }
+
+    fn fill(
+        &mut self,
+        eof: bool,
+        block: &mut [u8],
+        shared: &EngineShared,
+        telemetry: &AudioTelemetry,
+    ) -> Fill {
+        if let Some(settings) = self.control.snapshot_if_changed(&mut self.dsp_version) {
+            self.dsp.apply_settings(&settings, false);
+        }
+        while self.out_l.len() < self.block_frames && self.process_more(telemetry) {}
+        if eof && self.out_l.len() < self.block_frames && !self.tail_flushed {
+            let (l, r) = self.dsp.flush_tail(telemetry);
+            self.out_l.extend_from_slice(l);
+            self.out_r.extend_from_slice(r);
+            self.tail_flushed = true;
+        }
+        let errors = self.dsp.resampler_error_count();
+        shared.add_dropped_events((errors - self.resampler_errors) as u32);
+        self.resampler_errors = errors;
+
+        let music = self.out_l.len().min(self.block_frames);
+        if music < self.block_frames {
+            if !self.tail_flushed {
+                return Fill::Wait;
             }
+            if music == 0 {
+                return Fill::End;
+            }
+            self.out_l.resize(self.block_frames, 0.0);
+            self.out_r.resize(self.block_frames, 0.0);
+        }
+        let (l, r) = (&self.out_l[..self.block_frames], &self.out_r[..self.block_frames]);
+        self.dsp.write_pcm_bytes(l, r, self.quant, block);
+        self.out_l.drain(..self.block_frames);
+        self.out_r.drain(..self.block_frames);
+        Fill::Music(music)
+    }
+}
+
+/// Decides what the card's queue gets next. Knows nothing about WASAPI, so it can be tested.
+struct RenderState {
+    block_frames: usize,
+    music_queue: usize,
+    silence_queue: usize,
+    gen: u64,
+    primed: bool,
+    finished: bool,
+    /// Silent frames added to the queue since the last music.
+    silence: usize,
+}
+
+impl RenderState {
+    fn new(fmt: &NegotiatedFormat) -> Self {
+        let frames = |ms: usize| fmt.sample_rate as usize * ms / 1000;
+        // One block always has to fit behind what is in the queue.
+        let longest = (fmt.buffer_frames as usize).saturating_sub(fmt.block_frames());
+        Self {
+            block_frames: fmt.block_frames(),
+            music_queue: frames(MUSIC_QUEUE_MS).min(longest),
+            silence_queue: frames(SILENCE_QUEUE_MS).min(longest),
+            gen: 0,
+            primed: false,
+            finished: false,
+            // Nothing else is in the queue at the start.
+            silence: fmt.buffer_frames as usize,
         }
     }
+
+    /// Fills `block` if the card, which still has `queued` frames to play, should get one now.
+    fn next_block(
+        &mut self,
+        queued: usize,
+        source: &mut dyn BlockSource,
+        block: &mut [u8],
+        shared: &EngineShared,
+        telemetry: &AudioTelemetry,
+    ) -> bool {
+        let seeking = self.follow_seek(source, shared);
+        let paused = shared.paused.load(Ordering::Acquire);
+        let ended = shared.ended_gen.load(Ordering::Acquire) == self.gen;
+        let eof = shared.eof_gen.load(Ordering::Acquire) == self.gen;
+        shared
+            .queued_frames
+            .store(queued.saturating_sub(self.silence) as u64, Ordering::Release);
+        // One more block, because the card is a little behind its own numbers.
+        if self.finished && !paused && self.silence >= queued + self.block_frames {
+            store_ended_if_current(shared, self.gen);
+        }
+
+        if !(seeking || paused || ended || self.finished) {
+            if queued > self.music_queue {
+                return false;
+            }
+            self.primed |= eof || source.is_ready();
+            let fill = if self.primed {
+                source.fill(eof, block, shared, telemetry)
+            } else {
+                Fill::Wait
+            };
+            match fill {
+                Fill::Music(frames) => {
+                    if queued == 0 && self.silence == 0 {
+                        // This thread was held up for longer than the queue lasts.
+                        shared.invalidate_bit_perfect();
+                        telemetry.inc_xrun();
+                    }
+                    self.silence = self.block_frames - frames;
+                    shared
+                        .rendered_since_origin
+                        .fetch_add(frames as u64, Ordering::Relaxed);
+                    return true;
+                }
+                Fill::End => self.finished = true,
+                // The decoder still has as long as the queue lasts.
+                Fill::Wait if queued >= self.block_frames => return false,
+                Fill::Wait if self.primed => {
+                    self.primed = false;
+                    shared.invalidate_bit_perfect();
+                    telemetry.inc_xrun();
+                    telemetry.add_inserted_silence_frames(self.block_frames as u32);
+                }
+                Fill::Wait => {}
+            }
+        }
+
+        if queued > self.silence_queue {
+            return false;
+        }
+        block.fill(0);
+        telemetry.clear_live_meters();
+        self.silence += self.block_frames;
+        true
+    }
+
+    /// Phase 2 of the 2-phase seek handshake: waits for the decoder's ack BEFORE clearing what it
+    /// delivered earlier. Returns whether that is still missing.
+    fn follow_seek(&mut self, source: &mut dyn BlockSource, shared: &EngineShared) -> bool {
+        let requested = shared.seek_gen.load(Ordering::Acquire);
+        if requested == self.gen {
+            return false;
+        }
+        if shared.decoder_acked_gen.load(Ordering::Acquire) < requested {
+            return true;
+        }
+        source.clear();
+        self.primed = false;
+        self.finished = false;
+        shared.rendered_since_origin.store(0, Ordering::Release);
+        self.gen = requested;
+        shared.render_flushed_gen.store(requested, Ordering::Release);
+        false
+    }
+}
+
+fn run_render_loop(
+    output: &mut ExclusiveOutput,
+    source: &mut dyn BlockSource,
+    shared: &EngineShared,
+    telemetry: &AudioTelemetry,
+) -> Result<(), AudioError> {
+    let mut state = RenderState::new(&output.format);
+    let mut block = vec![0; state.block_frames * output.frame_bytes()];
+    while !shared.stop_flag.load(Ordering::Acquire) {
+        while state.next_block(output.queued()?, source, &mut block, shared, telemetry) {
+            output.write(&block)?;
+        }
+        thread::sleep(LOOK_INTERVAL);
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1620,84 +1316,313 @@ mod tests {
         assert_eq!(shared.ended_gen.load(Ordering::Acquire), 1);
     }
 
+    fn format(sample_rate: u32, queue_ms: u32) -> NegotiatedFormat {
+        NegotiatedFormat {
+            sample_rate,
+            bits_per_container: 32,
+            valid_bits: 24,
+            quant: SampleQuantization::Pcm24In32,
+            buffer_frames: sample_rate * queue_ms / 1000,
+        }
+    }
+
+    /// Hands out one value per millisecond of music. The values count up from 1.
+    struct Counter {
+        decoded: usize,
+        taken: usize,
+    }
+
+    impl BlockSource for Counter {
+        fn clear(&mut self) {
+            self.taken = self.decoded;
+        }
+
+        fn is_ready(&self) -> bool {
+            self.decoded - self.taken >= 80
+        }
+
+        fn fill(
+            &mut self,
+            eof: bool,
+            block: &mut [u8],
+            _shared: &EngineShared,
+            _telemetry: &AudioTelemetry,
+        ) -> Fill {
+            let ready = (self.decoded - self.taken).min(block.len());
+            if ready < block.len() && !eof {
+                return Fill::Wait;
+            }
+            if ready == 0 {
+                return Fill::End;
+            }
+            block.fill(0);
+            for byte in &mut block[..ready] {
+                self.taken += 1;
+                *byte = (self.taken % 251) as u8 + 1;
+            }
+            Fill::Music(ready)
+        }
+    }
+
+    /// A card at 1000 Hz with one byte per frame, so every number here is in milliseconds.
+    struct Card {
+        state: RenderState,
+        source: Counter,
+        shared: EngineShared,
+        telemetry: AudioTelemetry,
+        queue: std::collections::VecDeque<u8>,
+        heard: Vec<u8>,
+    }
+
+    impl Card {
+        fn new(queue_ms: u32) -> Self {
+            Self {
+                state: RenderState::new(&format(1000, queue_ms)),
+                source: Counter { decoded: 0, taken: 0 },
+                shared: EngineShared::new(false, 0.0, 0),
+                telemetry: AudioTelemetry::default(),
+                queue: vec![0; format(1000, queue_ms).block_frames()].into(),
+                heard: Vec::new(),
+            }
+        }
+
+        /// The card plays, and nobody looks after it.
+        fn hold_up(&mut self, ms: usize) {
+            for _ in 0..ms {
+                self.heard.push(self.queue.pop_front().unwrap_or(0));
+            }
+        }
+
+        fn look(&mut self) {
+            let mut block = vec![0; self.state.block_frames];
+            while self.state.next_block(
+                self.queue.len(),
+                &mut self.source,
+                &mut block,
+                &self.shared,
+                &self.telemetry,
+            ) {
+                self.queue.extend(&block);
+            }
+        }
+
+        fn run(&mut self, ms: usize) {
+            for _ in 0..ms / 5 {
+                self.hold_up(5);
+                self.look();
+            }
+        }
+
+        fn music(&self) -> Vec<u8> {
+            self.heard.iter().copied().filter(|&v| v != 0).collect()
+        }
+
+        fn underruns(&self) -> u32 {
+            self.telemetry.snapshot().4
+        }
+
+        fn has_ended(&self) -> bool {
+            self.shared.ended_gen.load(Ordering::Acquire) == self.state.gen
+        }
+    }
+
+    fn counted(from: usize, to: usize) -> Vec<u8> {
+        (from..=to).map(|n| (n % 251) as u8 + 1).collect()
+    }
+
+    /// No driver should do this, but the sound must neither fail nor hang if one does.
     #[test]
-    fn running_client_times_out_only_on_consecutive_missed_events() {
-        let mut missed = 0;
-        let mut wait = |code| handle_wait_result(code, &mut missed, 2);
-        assert_eq!(wait(WAIT_TIMEOUT.0), WaitOutcome::Continue);
-        assert_eq!(wait(WAIT_OBJECT_0.0), WaitOutcome::Ready);
-        assert_eq!(wait(WAIT_TIMEOUT.0), WaitOutcome::Continue);
-        assert_eq!(wait(WAIT_TIMEOUT.0), WaitOutcome::FatalTimeout);
+    fn a_queue_much_shorter_than_asked_for_still_plays_everything() {
+        for queue_ms in [10, 15, 20, 30, 45] {
+            let mut card = Card::new(queue_ms);
+            card.source.decoded = 2000;
+            card.shared.eof_gen.store(0, Ordering::Release);
+            for _ in 0..500 {
+                card.run(5);
+                assert!(card.queue.len() <= queue_ms as usize, "{queue_ms} ms");
+            }
+            assert!(card.music() == counted(1, 2000), "{queue_ms} ms");
+            assert_eq!(card.underruns(), 0, "{queue_ms} ms");
+            assert!(card.has_ended(), "{queue_ms} ms");
+        }
     }
 
     #[test]
-    fn test_drain_timeout_and_padding_error_handling() {
-        let mut drain = DrainState::inactive();
-        drain.begin();
-
-        // Timeouts also count during draining.
-        let mut timeouts = 0u32;
-        for _ in 0..(MAX_CONSECUTIVE_WAIT_TIMEOUTS - 1) {
-            assert_eq!(
-                handle_wait_result(
-                    WAIT_TIMEOUT.0,
-                    &mut timeouts,
-                    MAX_CONSECUTIVE_WAIT_TIMEOUTS
-                ),
-                WaitOutcome::Continue
-            );
+    fn a_held_up_render_thread_is_not_heard() {
+        for queue_ms in [250, 145] {
+            let mut card = Card::new(queue_ms);
+            card.source.decoded = 5000;
+            store_eof_if_current(&card.shared, 0);
+            for _ in 0..10 {
+                card.run(200);
+                card.hold_up(100);
+                card.look();
+                assert!(card.queue.len() <= queue_ms as usize);
+            }
+            card.run(3000);
+            assert_eq!(card.music(), counted(1, 5000));
+            let first = card.heard.iter().position(|&v| v != 0).unwrap();
+            assert!(card.heard[first..first + 5000].iter().all(|&v| v != 0));
+            assert_eq!(card.underruns(), 0);
         }
-        assert_eq!(
-            handle_wait_result(
-                WAIT_TIMEOUT.0,
-                &mut timeouts,
-                MAX_CONSECUTIVE_WAIT_TIMEOUTS
-            ),
-            WaitOutcome::FatalTimeout
-        );
+    }
 
-        // GetCurrentPadding error must abort without finishing drain cleanly.
-        let mut drain_err = DrainState::inactive();
-        drain_err.begin();
-        assert_eq!(
-            step_drain_after_release(&mut drain_err, Err("device invalidated".into())),
-            DrainStep::FatalPaddingError("device invalidated".into())
-        );
-        assert!(!drain_err.active);
-
-        // Normal drain: finishes only after DRAIN_INITIAL_BLOCKS == 0 and padding == 0.
-        let mut drain_ok = DrainState::inactive();
-        drain_ok.begin();
-        assert_eq!(
-            step_drain_after_release(&mut drain_ok, Ok(0)),
-            DrainStep::KeepDraining
-        );
-        assert_eq!(
-            step_drain_after_release(&mut drain_ok, Ok(0)),
-            DrainStep::Finished
-        );
-
-        // Non-zero padding delays completion up to DRAIN_MAX_EXTRA_BLOCKS.
-        let mut drain_slow = DrainState::inactive();
-        drain_slow.begin();
-        assert_eq!(
-            step_drain_after_release(&mut drain_slow, Ok(128)),
-            DrainStep::KeepDraining
-        );
-        assert_eq!(
-            step_drain_after_release(&mut drain_slow, Ok(128)),
-            DrainStep::KeepDraining
-        );
-        for _ in 0..(DRAIN_MAX_EXTRA_BLOCKS - 1) {
-            assert_eq!(
-                step_drain_after_release(&mut drain_slow, Ok(64)),
-                DrainStep::KeepDraining
-            );
+    #[test]
+    fn a_hold_up_longer_than_the_queue_is_counted() {
+        let mut card = Card::new(250);
+        card.source.decoded = 5000;
+        card.shared.bit_perfect_intact.store(true, Ordering::Release);
+        card.run(500);
+        assert_eq!(card.underruns(), 0);
+        for count in 1..=3 {
+            card.hold_up(200);
+            card.run(300);
+            assert_eq!(card.underruns(), count);
         }
-        assert_eq!(
-            step_drain_after_release(&mut drain_slow, Ok(64)),
-            DrainStep::Finished
-        );
+        assert!(!card.shared.bit_perfect_intact.load(Ordering::Acquire));
+
+        // Nothing is missing when that happens during a pause.
+        card.shared.paused.store(true, Ordering::Release);
+        card.hold_up(200);
+        card.run(300);
+        card.hold_up(200);
+        card.shared.paused.store(false, Ordering::Release);
+        card.run(300);
+        assert_eq!(card.underruns(), 3);
+    }
+
+    #[test]
+    fn the_end_is_reported_after_the_last_sound() {
+        let mut card = Card::new(250);
+        card.source.decoded = 510;
+        store_eof_if_current(&card.shared, 0);
+        while !card.has_ended() {
+            card.run(5);
+            assert!(card.heard.len() < 700);
+            let position = card
+                .shared
+                .rendered_since_origin
+                .load(Ordering::Acquire)
+                .saturating_sub(card.shared.queued_frames.load(Ordering::Acquire));
+            // The position was taken before the last look added something to the queue.
+            assert_eq!(position as usize, card.music().len());
+        }
+        assert_eq!(card.music(), counted(1, 510));
+        let silence = card.heard.iter().rev().take_while(|&&v| v == 0).count();
+        assert!((20..=40).contains(&silence), "{silence} ms after the last sound");
+        assert_eq!(card.underruns(), 0);
+    }
+
+    #[test]
+    fn a_slow_decoder_is_only_heard_once_the_queue_is_empty() {
+        let mut card = Card::new(250);
+        card.source.decoded = 300;
+        card.run(380);
+        // 300 ms of music and 20 ms of silence at the start are over by now.
+        assert_eq!(card.music(), counted(1, 300));
+        assert_eq!(card.underruns(), 1);
+        // Playing goes on once enough has been decoded again, not in scraps.
+        card.source.decoded += 60;
+        card.run(100);
+        assert_eq!(card.music(), counted(1, 300));
+        card.source.decoded += 200;
+        card.run(600);
+        assert_eq!(card.music(), counted(1, 560));
+        assert_eq!(card.underruns(), 2);
+    }
+
+    #[test]
+    fn pause_and_seek_go_by_the_music_that_is_still_queued() {
+        let mut card = Card::new(250);
+        card.source.decoded = 2000;
+        card.run(500);
+        card.shared.paused.store(true, Ordering::Release);
+        card.run(500);
+        let played = card.music().len();
+        assert_eq!(card.music(), counted(1, played));
+        let silence = card.heard.iter().rev().take_while(|&&v| v == 0).count();
+        assert!((340..=420).contains(&silence), "stopped {} ms after the click", 500 - silence);
+
+        card.shared.paused.store(false, Ordering::Release);
+        card.run(100);
+        assert!(card.music().len() >= played + 40, "came back too late");
+        assert_eq!(card.underruns(), 0);
+
+        // A seek waits for the decoder, throws the old samples away and plays the new ones.
+        card.shared.seek_gen.store(1, Ordering::Release);
+        card.run(100);
+        assert_eq!(card.shared.render_flushed_gen.load(Ordering::Acquire), 0);
+        card.shared.decoder_acked_gen.store(1, Ordering::Release);
+        card.run(5);
+        assert_eq!(card.shared.render_flushed_gen.load(Ordering::Acquire), 1);
+        card.heard.clear();
+        card.source.decoded += 500;
+        card.run(300);
+        let music = card.music();
+        assert!(music.windows(200).any(|w| w == counted(2001, 2200)));
+        assert_eq!(card.underruns(), 0);
+    }
+
+    #[test]
+    fn bit_perfect_blocks_keep_every_sample() {
+        let fmt = NegotiatedFormat {
+            bits_per_container: 16,
+            valid_bits: 16,
+            quant: SampleQuantization::Pcm16,
+            ..format(1000, 250)
+        };
+        let (mut ring, cons) = HeapRb::<i32>::new(1000).split();
+        let mut source = BitPerfectSource::new(cons, &fmt, 1000, 16);
+        let (shared, telemetry) = (EngineShared::new(false, 0.0, 0), AudioTelemetry::default());
+        let samples: Vec<i32> = (0..50).map(|n| n * 1311 - 32768).collect();
+        ring.push_slice(&samples);
+
+        let mut bytes = Vec::new();
+        let mut block = [1u8; 20 * 4];
+        assert_eq!(source.fill(false, &mut block, &shared, &telemetry), Fill::Music(20));
+        bytes.extend(block);
+        // The other 5 frames have to wait until it is clear that no more will follow.
+        assert_eq!(source.fill(false, &mut block, &shared, &telemetry), Fill::Wait);
+        assert_eq!(source.fill(true, &mut block, &shared, &telemetry), Fill::Music(5));
+        bytes.extend(block);
+        assert_eq!(source.fill(true, &mut block, &shared, &telemetry), Fill::End);
+
+        let (values, _) = bytes.as_chunks();
+        let played: Vec<i32> = values.iter().map(|&b| i16::from_le_bytes(b) as i32).collect();
+        assert_eq!(played[..50], samples[..]);
+        assert!(played[50..].iter().all(|&v| v == 0));
+    }
+
+    #[test]
+    fn the_dsp_source_plays_the_whole_track() {
+        let (src_rate, out_rate) = (44_100, 48_000);
+        let control = SharedDspControl::new(crate::dsp::DspSettings {
+            volume_percent: 100.0,
+            ..Default::default()
+        });
+        let (mut ring, cons) = HeapRb::<f64>::new(88_200).split();
+        let fmt = format(out_rate, 250);
+        let mut source = DspSource::new(cons, src_rate, &fmt, 88_200, control).unwrap();
+        let (shared, telemetry) = (EngineShared::new(false, 0.0, 0), AudioTelemetry::default());
+        ring.push_slice(&vec![0.25; 44_100]);
+
+        let mut block = vec![0; source.block_frames * 8];
+        let mut played = Vec::new();
+        let mut eof = false;
+        loop {
+            match source.fill(eof, &mut block, &shared, &telemetry) {
+                Fill::Music(frames) => {
+                    let (values, _) = block[..frames * 8].as_chunks();
+                    played.extend(values.iter().step_by(2).map(|&b| i32::from_le_bytes(b)));
+                }
+                Fill::Wait => eof = true,
+                Fill::End => break,
+            }
+        }
+        // Half a second of music comes out complete, behind the delay of the DSP.
+        let loud = played.iter().filter(|v| v.abs() > i32::MAX / 16).count();
+        assert!(loud.abs_diff(24_000) < 200, "{loud} frames of music");
+        assert!(played.len() < 24_000 + source.dsp.latency_samples() * 2 + 2000);
     }
 
     struct FailingDecoderDriver;

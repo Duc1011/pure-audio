@@ -102,6 +102,7 @@ pub fn estimate_resampler_plan(in_rate: u32, out_rate: u32) -> Result<Option<Res
 pub struct StereoResampler {
     inner: Option<FftFixedIn<f64>>,
     chunk_size_in: usize,
+    max_held_frames: usize,
     in_l: Vec<f64>,
     in_r: Vec<f64>,
     out_l: Vec<f64>,
@@ -117,6 +118,7 @@ impl StereoResampler {
             return Ok(Self {
                 inner: None,
                 chunk_size_in: 0,
+                max_held_frames: 0,
                 in_l: Vec::new(),
                 in_r: Vec::new(),
                 out_l: Vec::new(),
@@ -143,6 +145,7 @@ impl StereoResampler {
         Ok(Self {
             inner: Some(inner),
             chunk_size_in,
+            max_held_frames: chunk_size_in + plan.fft_size_in as usize,
             in_l: vec![0.0; chunk_size_in],
             in_r: vec![0.0; chunk_size_in],
             out_l: vec![0.0; max_out],
@@ -168,6 +171,12 @@ impl StereoResampler {
 
     pub fn output_delay(&self) -> usize {
         self.inner.as_ref().map_or(0, |r| r.output_delay())
+    }
+
+    /// Most input frames that can be waiting here without having produced output: one unfilled
+    /// chunk plus one unfinished FFT block (`0` in passthrough mode).
+    pub fn max_held_frames(&self) -> usize {
+        self.max_held_frames
     }
 
     /// Returns the number of additional input frames needed to complete the next FFT chunk

@@ -4,9 +4,12 @@ use std::f64::consts::PI;
 use std::sync::Arc;
 
 pub const FIR_TAPS: usize = 4096;
-pub const FIR_BLOCK_SIZE: usize = 2048;
-pub const FIR_FFT_SIZE: usize = 8192; // Next power of two >= FIR_TAPS + FIR_BLOCK_SIZE - 1 (4096 + 2048 - 1 = 6143)
-pub const FIR_DELAY_SAMPLES: usize = FIR_BLOCK_SIZE + FIR_TAPS / 2; // 4096 exact constant latency
+/// Input frames convolved at a time. All of them have to arrive first, so this adds to the latency.
+pub const FIR_BLOCK_SIZE: usize = 512;
+/// Shortest length that is fast to transform (2^9 * 9) and holds FIR_TAPS + FIR_BLOCK_SIZE - 1.
+pub const FIR_FFT_SIZE: usize = 4608;
+const _: () = assert!(FIR_FFT_SIZE >= FIR_TAPS + FIR_BLOCK_SIZE - 1);
+pub const FIR_DELAY_SAMPLES: usize = FIR_BLOCK_SIZE + FIR_TAPS / 2; // 2560 exact constant latency
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum FilterType {
@@ -725,6 +728,27 @@ Filter 4: ON HSC Fc 8000 Hz Gain -1.5 dB Q 0.8
             (max_out - expected).abs() < 0.03,
             "expected ~{expected}, got {max_out}"
         );
+    }
+
+    #[test]
+    fn convolver_matches_a_direct_convolution() {
+        let (_, bands) = EqPreset::WarmMusical.bands_and_preamp();
+        let ir = synthesize_linear_phase_fir(&bands, 48000.0);
+        let mut convolver = FirConvolver::new(&bands, 48000.0);
+        // Every sample is different, so a wrong offset or a missing block cannot go unnoticed.
+        let side = |n: usize, step: usize| ((n * step % 2003) as f64) / 1001.0 - 1.0;
+        let total = FIR_TAPS + 3 * FIR_BLOCK_SIZE + 7;
+        let out: Vec<_> =
+            (0..total).map(|n| convolver.process_sample(side(n, 937), side(n, 461))).collect();
+
+        assert!(out[..FIR_BLOCK_SIZE].iter().all(|&o| o == (0.0, 0.0)));
+        for (n, &(l, r)) in out[FIR_BLOCK_SIZE..].iter().enumerate().step_by(37) {
+            let direct = |step: usize| -> f64 {
+                (0..FIR_TAPS.min(n + 1)).map(|k| ir[k] * side(n - k, step)).sum()
+            };
+            assert!((l - direct(937)).abs() < 1e-12, "left {n}: {l} instead of {}", direct(937));
+            assert!((r - direct(461)).abs() < 1e-12, "right {n}: {r} instead of {}", direct(461));
+        }
     }
 
     #[test]

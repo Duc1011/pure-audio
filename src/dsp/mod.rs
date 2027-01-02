@@ -189,6 +189,15 @@ impl AudioTelemetry {
         }
     }
 
+    /// Zeroes the level meters and the spectrum when nothing is playing.
+    /// The health counters keep their values.
+    pub fn clear_live_meters(&self) {
+        self.update(0.0, 0.0, 0.0, 0.0);
+        for slot in &self.spectrum_bits {
+            slot.store(0, Ordering::Relaxed);
+        }
+    }
+
     pub fn spectrum_snapshot(&self) -> [f32; SPECTRUM_BINS] {
         let mut out = [0.0_f32; SPECTRUM_BINS];
         for (slot, src) in out.iter_mut().zip(self.spectrum_bits.iter()) {
@@ -234,14 +243,11 @@ impl AudioTelemetry {
     }
 
     pub fn reset(&self) {
-        self.update(0.0, 0.0, 0.0, 0.0);
+        self.clear_live_meters();
         self.xrun_count.store(0, Ordering::Relaxed);
         self.dropped_capture_frames.store(0, Ordering::Relaxed);
         self.inserted_silence_frames.store(0, Ordering::Relaxed);
         self.drift_trim_frames.store(0, Ordering::Relaxed);
-        for slot in &self.spectrum_bits {
-            slot.store(0, Ordering::Relaxed);
-        }
     }
 }
 
@@ -324,6 +330,9 @@ pub struct DspPipeline {
     fir_latency_active: bool,
     ab_bypass: bool,
     crossfeed_enabled: bool,
+    /// Share of crossfeed in the output: 0.0 = off, 1.0 = on, in between while switching.
+    crossfeed_mix: f64,
+    crossfeed_mix_step: f64,
     limiter_enabled: bool,
     limiter_latency_active: bool,
     dither_enabled: bool,
@@ -402,6 +411,8 @@ impl DspPipeline {
             fir_latency_active: initial.fir_eq_enabled,
             ab_bypass: initial.ab_bypass,
             crossfeed_enabled: initial.crossfeed_enabled,
+            crossfeed_mix: if initial.crossfeed_enabled { 1.0 } else { 0.0 },
+            crossfeed_mix_step: 1.0 / (((output_rate as usize) / 50).max(1) as f64), // 20 ms
             limiter_enabled: initial.limiter_enabled,
             limiter_latency_active: initial.limiter_enabled,
             dither_enabled: initial.dither_enabled,
@@ -479,6 +490,11 @@ impl DspPipeline {
         fir_out_delay + resamp_delay + lim_delay
     }
 
+    /// Most input frames that can be waiting inside the resampler (`0` when the rates match).
+    pub fn resampler_held_frames(&self) -> usize {
+        self.resampler.max_held_frames()
+    }
+
     pub fn resampler_error_count(&self) -> u64 {
         self.resampler
             .error_count()
@@ -500,10 +516,11 @@ impl DspPipeline {
         self.dry_delay_r.fill(0.0);
         self.dry_delay_pos = 0;
         self.crossfeed.reset();
+        self.crossfeed_mix = if self.crossfeed_enabled { 1.0 } else { 0.0 };
         self.limiter.reset();
         self.resampler.reset();
         self.dry_resampler.reset();
-        self.spectrum = SpectrumAnalyzer::new(self.output_rate as f64);
+        self.spectrum.reset();
         self.spectrum_bins.fill(0.0);
         self.current_preamp_lin = self.target_preamp_lin;
         self.current_volume_lin = self.target_volume_lin;
@@ -578,6 +595,10 @@ impl DspPipeline {
             self.fir_latency_active = true;
         }
         self.ab_bypass = settings.ab_bypass;
+        if settings.crossfeed_enabled && self.crossfeed_mix == 0.0 {
+            // The filter stood still while crossfeed was off: start it clean, not from old audio.
+            self.crossfeed.reset();
+        }
         self.crossfeed_enabled = settings.crossfeed_enabled;
         self.limiter_enabled = settings.limiter_enabled;
         if self.limiter_enabled {
@@ -631,7 +652,7 @@ impl DspPipeline {
             self.active_bands = effective_bands;
         } else if bands_changed {
             // FIR latency domain is latched active: toggling fir_enabled false transitions
-            // smoothly to a live 4096-sample identity path (never skips or drops/duplicates
+            // smoothly to a live identity path of the same length (never skips or drops/duplicates
             // impulses), and toggling back true crossfades back into the active FIR kernel.
             if self.xfade_warmup == 0 {
                 std::mem::swap(&mut self.fir_active, &mut self.fir_prev);
@@ -696,7 +717,7 @@ impl DspPipeline {
 
         if self.fir_latency_active {
             if self.xfade_warmup > 0 {
-                // Fill fir_active's 4096-sample FIR pipeline while outputting 100% fir_prev.
+                // Fill fir_active's FIR pipeline while outputting 100% fir_prev.
                 let (prev_l, prev_r) = self.fir_prev.process_sample(l, r);
                 let _ = self.fir_active.process_sample(l, r);
                 l = prev_l;
@@ -731,8 +752,20 @@ impl DspPipeline {
             let mut proc_l = self.resamp_l[i];
             let mut proc_r = self.resamp_r[i];
 
-            if self.crossfeed_enabled {
-                (proc_l, proc_r) = self.crossfeed.process_sample(proc_l, proc_r);
+            // Blend crossfeed in and out over 20 ms: switching it in one sample is an audible click.
+            self.crossfeed_mix = if self.crossfeed_enabled {
+                (self.crossfeed_mix + self.crossfeed_mix_step).min(1.0)
+            } else {
+                (self.crossfeed_mix - self.crossfeed_mix_step).max(0.0)
+            };
+            if self.crossfeed_mix > 0.0 {
+                let (wet_l, wet_r) = self.crossfeed.process_sample(proc_l, proc_r);
+                if self.crossfeed_mix < 1.0 {
+                    proc_l = proc_l * (1.0 - self.crossfeed_mix) + wet_l * self.crossfeed_mix;
+                    proc_r = proc_r * (1.0 - self.crossfeed_mix) + wet_r * self.crossfeed_mix;
+                } else {
+                    (proc_l, proc_r) = (wet_l, wet_r);
+                }
             }
 
             // Smooth exponential volume + gain boost + A/B auto-gain + A/B dry/wet mix ramp
@@ -1278,7 +1311,7 @@ mod tests {
             "Click detected during FIR crossfade: max_delta={max_delta}"
         );
 
-        // Now verify switching empty -> non-empty warms up fir_active for 4096 samples while
+        // Now verify switching empty -> non-empty warms up fir_active for its whole latency while
         // outputting 100% fir_prev, then crossfades with zero silence gap and zero click.
         settings.bass_db = -3.0;
         settings.treble_db = 3.0;
@@ -1879,7 +1912,8 @@ mod tests {
         let telem = AudioTelemetry::default();
 
         let total = 80000usize;
-        let impulse1 = 46000usize;
+        // Goes in before the first toggle and comes out a while after its crossfade.
+        let impulse1 = 50096 - FIR_DELAY_SAMPLES;
         let impulse2 = 60000usize;
         let mut out = Vec::with_capacity(total);
 
@@ -2184,10 +2218,10 @@ mod tests {
             ..DspSettings::default()
         };
         let cases: [(u32, u32, usize); 4] = [
-            (48000, 48000, 4205),
-            (44100, 48000, 4887),
-            (48000, 96000, 8909),
-            (192000, 48000, 1389),
+            (48000, 48000, 2669),
+            (44100, 48000, 3215),
+            (48000, 96000, 5837),
+            (192000, 48000, 1005),
         ];
         for (in_rate, out_rate, expected_formula) in cases {
             let mut pipe = DspPipeline::new_fixed_latency(in_rate, out_rate, &settings);
@@ -2736,6 +2770,71 @@ mod tests {
                 "delayed preamp dip/step at sample {i} after FIR off: {v}"
             );
         }
+    }
+
+    #[test]
+    fn test_crossfeed_switch_does_not_click() {
+        // Bass in one channel only is where crossfeed changes the signal the most.
+        const BLOCK: usize = 512;
+        let settings = |crossfeed_enabled: bool| DspSettings {
+            crossfeed_enabled,
+            volume_percent: 100.0,
+            dither_enabled: false,
+            ..DspSettings::default()
+        };
+        let tone = |n: usize| {
+            (0.5 * (2.0 * std::f64::consts::PI * 100.0 * (n as f64) / 48000.0).sin()) as f32
+        };
+        let largest_step =
+            |x: &[f64]| x.windows(2).fold(0.0_f64, |m, w| m.max((w[1] - w[0]).abs()));
+
+        for starts_on in [true, false] {
+            // Switch at eight different points of the 480-sample wave.
+            for phase in 0..8 {
+                let mut pipe = DspPipeline::new_fixed_latency(48000, 48000, &settings(starts_on));
+                let telemetry = AudioTelemetry::default();
+                let (mut left, mut right) = (Vec::new(), Vec::new());
+                for block in 0..24 {
+                    if block == 16 {
+                        pipe.apply_settings(&settings(!starts_on), false);
+                    }
+                    let start = phase * 60 + block * BLOCK;
+                    let input: Vec<f32> =
+                        (start..start + BLOCK).flat_map(|n| [tone(n), 0.0]).collect();
+                    let (l, r) = pipe.process_frames(&input, &telemetry);
+                    left.extend_from_slice(l);
+                    right.extend_from_slice(r);
+                }
+                for (name, x) in [("left", &left), ("right", &right)] {
+                    let steady = largest_step(&x[12 * BLOCK..16 * BLOCK])
+                        .max(largest_step(&x[20 * BLOCK..]));
+                    let switching = largest_step(&x[16 * BLOCK..20 * BLOCK]);
+                    assert!(
+                        switching <= steady * 1.1,
+                        "{name}, starts_on={starts_on}, phase {phase}: step {switching} vs {steady}"
+                    );
+                }
+                // The switch must really have happened: only crossfeed puts sound on the right.
+                let right_level = right[20 * BLOCK..].iter().fold(0.0_f64, |m, v| m.max(v.abs()));
+                assert_eq!(right_level > 0.05, !starts_on, "right level {right_level}");
+                assert!(!starts_on || right_level < 1e-9, "right level {right_level}");
+            }
+        }
+    }
+
+    #[test]
+    fn test_clear_live_meters_keeps_health_counters() {
+        let telemetry = AudioTelemetry::default();
+        telemetry.update(0.5, 0.4, 0.3, 0.2);
+        telemetry.update_spectrum(&[0.7; SPECTRUM_BINS]);
+        telemetry.inc_xrun();
+        telemetry.add_inserted_silence_frames(960);
+        telemetry.add_drift_trim_frames(10);
+
+        telemetry.clear_live_meters();
+        assert_eq!(telemetry.snapshot(), (0.0, 0.0, 0.0, 0.0, 1));
+        assert_eq!(telemetry.spectrum_snapshot(), [0.0; SPECTRUM_BINS]);
+        assert_eq!(telemetry.health_snapshot(), (0, 960, 10));
     }
 }
 
