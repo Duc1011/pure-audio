@@ -1,6 +1,6 @@
 use crate::audio::devices::{
-    has_pending_recovery_state, recover_from_previous_crash, scan_audio_topology, AudioDeviceInfo,
-    AudioTopology,
+    has_pending_recovery_state, recover_from_previous_crash, scan_audio_topology,
+    write_unique_corrupt_backup, AudioDeviceInfo, AudioTopology,
 };
 use crate::audio::wasapi_engine::{play_exclusive_test_chime, PureAudioEngine};
 use crate::dsp::fir_eq::{compute_eq_curve_db, parse_autoeq_txt, EqPreset};
@@ -83,23 +83,47 @@ fn config_path() -> PathBuf {
     legacy_config_path().unwrap_or_else(|| PathBuf::from("pure_audio_config.json"))
 }
 
-fn load_config() -> AppConfig {
-    let path = config_path();
-    if let Ok(text) = std::fs::read_to_string(&path) {
-        if let Ok(cfg) = serde_json::from_str::<AppConfig>(&text) {
-            return cfg;
+/// Loads the saved settings. When the settings file exists but cannot be used, returns the defaults
+/// and a warning.
+fn load_config_from(
+    path: &std::path::Path,
+    legacy: Option<PathBuf>,
+) -> (AppConfig, Option<String>) {
+    let problem = match std::fs::read(path) {
+        Ok(bytes) => match serde_json::from_slice::<AppConfig>(&bytes) {
+            Ok(cfg) => return (cfg, None),
+            // Copy the file now: the next save overwrites it.
+            Err(e) => match write_unique_corrupt_backup(path, &bytes) {
+                Ok(backup) => format!(
+                    "Tệp cấu hình bị hỏng ({e}). Bản sao của tệp: {}.",
+                    backup.display()
+                ),
+                Err(backup_err) => format!(
+                    "Tệp cấu hình {} bị hỏng ({e}) và không sao lưu được ({backup_err}). Thay đổi cài đặt sẽ ghi đè tệp này.",
+                    path.display()
+                ),
+            },
+        },
+        // Settings from versions that kept them next to the program are only taken over while there
+        // is no config.json. Later they are out of date, and their volume may be far too loud.
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let legacy_config = legacy
+                .filter(|legacy_path| legacy_path != path)
+                .and_then(|legacy_path| std::fs::read(legacy_path).ok())
+                .and_then(|bytes| serde_json::from_slice(&bytes).ok());
+            return (legacy_config.unwrap_or_default(), None);
         }
-    }
-    if let Some(legacy) = legacy_config_path() {
-        if legacy != path {
-            if let Ok(text) = std::fs::read_to_string(&legacy) {
-                if let Ok(cfg) = serde_json::from_str::<AppConfig>(&text) {
-                    return cfg;
-                }
-            }
-        }
-    }
-    AppConfig::default()
+        Err(e) => format!(
+            "Không đọc được tệp cấu hình {} ({e}). Thay đổi cài đặt sẽ ghi đè tệp này.",
+            path.display()
+        ),
+    };
+    let defaults = AppConfig::default();
+    let warning = format!(
+        "{problem} App đang dùng cài đặt mặc định, âm lượng {:.0}%. Hãy kiểm tra lại âm lượng trước khi phát.",
+        defaults.dsp.volume_percent
+    );
+    (defaults, Some(warning))
 }
 
 fn config_tmp_path(path: &std::path::Path) -> PathBuf {
@@ -302,7 +326,8 @@ impl PureAudioApp {
         Self::apply_studio_theme(&cc.egui_ctx);
 
         let recovered_msg = recover_from_previous_crash();
-        let mut config = load_config();
+        let (mut config, config_warning) =
+            load_config_from(&config_path(), legacy_config_path());
         let (topology, scan_error) = match scan_audio_topology() {
             Ok(topo) => (Some(topo), None),
             Err(e) => (
@@ -350,7 +375,7 @@ impl PureAudioApp {
             seek_drag_track_idx: None,
             pending_d1_confirm: None,
             status_msg,
-            error_msg: None,
+            error_msg: config_warning,
             recovery_warning,
             scan_error,
             config_dirty: false,
@@ -3728,7 +3753,7 @@ impl eframe::App for PureAudioApp {
                 ui.horizontal(|ui| {
                     let left_txt = match self.active_tab {
                         AppTab::SystemWide => {
-                            "64-bit f64  ·  Độ trễ cố định 87.6 ms (48 kHz)  ·  TPDF Dither"
+                            "64-bit f64  ·  Độ trễ khoảng 0.2 giây  ·  TPDF Dither"
                         }
                         AppTab::DirectPlayer => {
                             "Symphonia 0.5  ·  Không cần VB-CABLE  ·  WASAPI Exclusive"
@@ -3737,9 +3762,9 @@ impl eframe::App for PureAudioApp {
                     ui.label(egui::RichText::new(left_txt).size(10.5).color(TEXT_MUTED));
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                         let right_txt = if sys_active || direct_active {
-                            "Đang phát  ·  v1.2.0"
+                            concat!("Đang phát  ·  v", env!("CARGO_PKG_VERSION"))
                         } else {
-                            "Sẵn sàng  ·  v1.2.0"
+                            concat!("Sẵn sàng  ·  v", env!("CARGO_PKG_VERSION"))
                         };
                         ui.label(egui::RichText::new(right_txt).size(10.0).color(TEXT_MUTED));
                     });
@@ -4122,6 +4147,80 @@ mod tests {
             app.recovery_warning.as_deref(),
             Some("Cảnh báo khôi phục chưa hoàn tất")
         );
+    }
+
+    #[test]
+    fn broken_config_is_backed_up_before_the_next_save_overwrites_it() {
+        let dir = std::env::temp_dir().join(format!("pureaudio_cfg_broken_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let backups = || -> Vec<Vec<u8>> {
+            std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|entry| entry.unwrap().path())
+                .filter(|p| p.extension().is_some_and(|ext| ext == "bak"))
+                .map(|p| std::fs::read(p).unwrap())
+                .collect()
+        };
+
+        // No file yet: defaults, and nothing to warn about.
+        assert!(load_config_from(&path, None).1.is_none());
+
+        let mut cfg = AppConfig::default();
+        cfg.dsp.volume_percent = 35.0;
+        save_config_to(&path, &cfg).unwrap();
+        let (loaded, warning) = load_config_from(&path, None);
+        assert_eq!(loaded.dsp.volume_percent, 35.0);
+        assert!(warning.is_none() && backups().is_empty());
+
+        // A file cut off halfway must survive the next save, with one copy however often we start.
+        let mut broken = std::fs::read(&path).unwrap();
+        broken.truncate(broken.len() / 2);
+        std::fs::write(&path, &broken).unwrap();
+        for _ in 0..2 {
+            let (loaded, warning) = load_config_from(&path, None);
+            assert_eq!(
+                loaded.dsp.volume_percent,
+                AppConfig::default().dsp.volume_percent
+            );
+            assert!(warning.unwrap().contains(".bak"));
+        }
+        save_config_to(&path, &cfg).unwrap();
+        assert_eq!(backups(), [broken]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn old_settings_are_only_taken_over_while_there_is_no_config() {
+        let dir = std::env::temp_dir().join(format!("pureaudio_cfg_legacy_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("config.json");
+        let legacy = dir.join("pure_audio_config.json");
+        let mut old = AppConfig::default();
+        old.dsp.volume_percent = 97.5;
+        save_config_to(&legacy, &old).unwrap();
+
+        // First start of a newer version: the old settings are taken over without a warning.
+        let (loaded, warning) = load_config_from(&path, Some(legacy.clone()));
+        assert_eq!(loaded.dsp.volume_percent, 97.5);
+        assert!(warning.is_none());
+
+        // A broken config must not bring the old, much louder volume back.
+        std::fs::write(&path, b"{ broken").unwrap();
+        let (loaded, warning) = load_config_from(&path, Some(legacy.clone()));
+        let default_volume = AppConfig::default().dsp.volume_percent;
+        assert_eq!(loaded.dsp.volume_percent, default_volume);
+        assert!(warning.unwrap().contains(&format!("{default_volume:.0}%")));
+
+        // The same when it cannot be read at all (here: a folder with that name).
+        std::fs::remove_file(&path).unwrap();
+        std::fs::create_dir(&path).unwrap();
+        let (loaded, warning) = load_config_from(&path, Some(legacy));
+        assert_eq!(loaded.dsp.volume_percent, default_volume);
+        assert!(warning.is_some());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

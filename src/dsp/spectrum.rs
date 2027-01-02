@@ -99,6 +99,14 @@ impl SpectrumAnalyzer {
         }
     }
 
+    /// Forgets all buffered audio and temporal smoothing without allocating.
+    pub fn reset(&mut self) {
+        self.ring_buf.fill(0.0);
+        self.write_pos = 0;
+        self.samples_since_fft = 0;
+        self.smoothed = [0.0; SPECTRUM_BINS];
+    }
+
     /// Feeds stereo `f64` samples into the analyzer ring buffer.
     /// When a new FFT hop completes, updates `out_bins` with 64 logarithmically spaced
     /// normalized magnitudes in `[0.0, 1.0]` (`-60..0 dB`) with temporal smoothing and returns `true`.
@@ -231,5 +239,27 @@ mod tests {
         for &v in &bins {
             assert_eq!(v, 0.0);
         }
+    }
+
+    #[test]
+    fn test_spectrum_reset_matches_a_fresh_analyzer() {
+        let tone = |n: usize, freq: f64| -> Vec<f64> {
+            (0..n)
+                .map(|i| 0.5 * (2.0 * PI * freq * (i as f64) / 48000.0).sin())
+                .collect()
+        };
+        let mut used = SpectrumAnalyzer::new(48000.0);
+        let mut fresh = SpectrumAnalyzer::new(48000.0);
+        let (mut used_bins, mut fresh_bins) = ([0.0_f32; SPECTRUM_BINS], [0.0_f32; SPECTRUM_BINS]);
+
+        // Stop mid-hop so leftover samples and the hop counter must be cleared as well.
+        let old = tone(4321, 200.0);
+        used.push_stereo(&old, &old, &mut used_bins);
+        used.reset();
+
+        let next = tone(2048, 5000.0);
+        assert!(used.push_stereo(&next, &next, &mut used_bins));
+        assert!(fresh.push_stereo(&next, &next, &mut fresh_bins));
+        assert_eq!(used_bins, fresh_bins);
     }
 }

@@ -2519,11 +2519,12 @@ checksum = "3d595e54a326bc53c1c197b32d295e14b169e3cfeaa8dc82b529f947fba6bcf5"
 
 [[package]]
 name = "pure-audio"
-version = "1.2.0"
+version = "1.2.1"
 dependencies = [
  "eframe",
  "parking_lot",
  "rand 0.8.8",
+ "raw-window-handle",
  "rfd",
  "ringbuf",
  "rubato",

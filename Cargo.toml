@@ -1,6 +1,6 @@
 [package]
 name = "pure-audio"
-version = "1.2.0"
+version = "1.2.1"
 edition = "2021"
 description = "1-click system-wide 64-bit DSP and WASAPI Exclusive audio optimizer for wired headphones"
 
@@ -15,7 +15,9 @@ windows = { version = "0.58", features = [
     "Win32_System_Com",
     "Win32_System_Com_StructuredStorage",
     "Win32_System_Threading",
+    "Win32_UI_Shell",
     "Win32_UI_Shell_PropertiesSystem",
+    "Win32_UI_WindowsAndMessaging",
     "Win32_Devices_FunctionDiscovery",
     "Win32_System_Registry",
     "Win32_Security",
@@ -26,6 +28,7 @@ rustfft = "6"
 rubato = "0.15"
 ringbuf = "0.4"
 parking_lot = "0.12"
+raw-window-handle = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 rfd = "0.15"

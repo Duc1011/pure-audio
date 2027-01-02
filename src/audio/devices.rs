@@ -956,7 +956,10 @@ pub fn recover_from_previous_crash() -> Option<String> {
     )
 }
 
-fn write_unique_corrupt_backup(path: &std::path::Path, bytes: &[u8]) -> Result<PathBuf, String> {
+pub(crate) fn write_unique_corrupt_backup(
+    path: &std::path::Path,
+    bytes: &[u8],
+) -> Result<PathBuf, String> {
     use std::io::Write;
     if let (Some(parent), Some(base_name)) = (path.parent(), path.file_name()) {
         let prefix = format!("{}.corrupt-", base_name.to_string_lossy());

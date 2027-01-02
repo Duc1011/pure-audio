@@ -144,6 +144,40 @@ fn build_app_icon() -> egui::IconData {
     }
 }
 
+/// When Windows shuts down or the user signs out, it ends the app without closing its window. With
+/// Tab 1 on, the PC would then start without sound the next time: everything would still be played
+/// into VB-Cable.
+fn restore_devices_when_windows_ends(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::UI::Shell::{DefSubclassProc, SetWindowSubclass};
+    use windows::Win32::UI::WindowsAndMessaging::WM_ENDSESSION;
+
+    unsafe extern "system" fn on_message(
+        window: HWND,
+        message: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+        _id: usize,
+        _data: usize,
+    ) -> LRESULT {
+        // Zero means that another program has stopped the shutdown.
+        if message == WM_ENDSESSION && wparam.0 != 0 {
+            if let Some(result) = audio::devices::recover_from_previous_crash() {
+                eprintln!("PureAudio at the end of the Windows session: {result}");
+            }
+        }
+        DefSubclassProc(window, message, wparam, lparam)
+    }
+
+    if let Ok(RawWindowHandle::Win32(window)) = cc.window_handle().map(|w| w.as_raw()) {
+        let window = HWND(window.hwnd.get() as *mut std::ffi::c_void);
+        if !unsafe { SetWindowSubclass(window, Some(on_message), 1, 0) }.as_bool() {
+            eprintln!("PureAudio cannot notice the end of the Windows session");
+        }
+    }
+}
+
 fn main() -> eframe::Result<()> {
     if std::env::args().any(|a| a == "--probe") {
         let code = run_probe();
@@ -171,6 +205,9 @@ fn main() -> eframe::Result<()> {
     eframe::run_native(
         "PureAudio",
         options,
-        Box::new(|cc| Ok(Box::new(PureAudioApp::new(cc)))),
+        Box::new(|cc| {
+            restore_devices_when_windows_ends(cc);
+            Ok(Box::new(PureAudioApp::new(cc)))
+        }),
     )
 }
